@@ -15,6 +15,7 @@ import { createAiProvider } from "./ai-provider.mjs";
 import { createSwiggyGateway } from "./swiggy-gateway.mjs";
 import { instrumentToolCall } from "./telemetry.mjs";
 import {
+  applyGroupSwap,
   cancelGroupSession,
   confirmGroupCart,
   createGroupSession,
@@ -148,6 +149,9 @@ export function createTools(runtime = createToolRuntime()) {
     },
     async select_group_option(args = {}) {
       return selectGroupOption(args);
+    },
+    async apply_group_swap(args = {}) {
+      return applyGroupSwap(args);
     },
     async confirm_group_cart(args = {}) {
       return confirmGroupCart(args, runtime);

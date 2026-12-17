@@ -1,7 +1,13 @@
 import crypto from "node:crypto";
 import { makeRecommendationId, normalizeList, nowIso } from "./contracts.mjs";
 import { getGroupSession, logAudit, recordMealHistory, saveGroupSession } from "./memory.mjs";
-import { buildConfirmedCart, planOfficeLunch } from "./recommender.mjs";
+import {
+  applySwapToOption,
+  buildConfirmedCart,
+  participantItemCompatible,
+  participantProductCompatible,
+  planOfficeLunch
+} from "./recommender.mjs";
 
 const STATES = new Set([
   "collecting",
@@ -170,6 +176,10 @@ export async function confirmGroupCart(args = {}, runtime) {
   }
   assertState(session, "awaiting_creator_confirmation");
   if (args.confirmed !== true) throw stateError("Explicit creator confirmation is required");
+  const optionForCheck =
+    session.recommendation.options.find((option) => option.optionId === session.selectedOptionId) ||
+    session.recommendation.options[0];
+  validatePlanAssignmentsForSubmissions(optionForCheck, session.submissions);
   session.cart = await buildConfirmedCart({
     recommendation: session.recommendation,
     optionId: session.selectedOptionId,
@@ -211,6 +221,111 @@ export async function confirmGroupCart(args = {}, runtime) {
   await saveGroupSession(session);
   await logAudit("group_cart_built", { sessionId: session.sessionId });
   return privateSessionView(session);
+}
+
+export async function applyGroupSwap(args = {}) {
+  const session = await requireSession(args.sessionId);
+  requireManager(session, args.actorId);
+  if (!["awaiting_manager", "awaiting_creator_confirmation"].includes(session.state)) {
+    throw stateError(`Cannot apply a swap while session is ${session.state}`);
+  }
+  const options = session.recommendation?.options || [];
+  const optionId = args.optionId || session.selectedOptionId || options[0]?.optionId;
+  const option = options.find((candidate) => candidate.optionId === optionId);
+  if (!option) {
+    const error = new Error("Unknown group recommendation option");
+    error.status = 404;
+    throw error;
+  }
+  if (!args.suggestionId) {
+    const error = new Error("suggestionId is required");
+    error.status = 400;
+    throw error;
+  }
+  const suggestion = (option.swapSuggestions || []).find((item) => item.suggestionId === args.suggestionId);
+  if (!suggestion) {
+    const error = new Error("Unknown swap suggestion for this plan");
+    error.status = 404;
+    throw error;
+  }
+  const submission = session.submissions[suggestion.participantId];
+  if (!submission) {
+    const error = new Error("This participant preference is no longer in the session");
+    error.status = 409;
+    throw error;
+  }
+  if (!participantItemCompatible(suggestion.to.item, submission)) {
+    const error = new Error("This swap breaks a hard dietary rule");
+    error.status = 409;
+    throw error;
+  }
+  const allowedPerPerson =
+    suggestion.type === "raise_budget" ? Number(suggestion.newBudgetPerPerson) : session.budgetPerPerson;
+  if (allowedPerPerson > 2000) {
+    const error = new Error("This swap raises the budget above the allowed ceiling");
+    error.status = 409;
+    throw error;
+  }
+  const currentBudgetPerPerson = session.budgetPerPerson;
+  const currentTotalBudget = session.totalBudget;
+  const rebuilt = applySwapToOption({
+    option,
+    suggestion,
+    participants: Object.values(session.submissions),
+    headcount: session.headcount,
+    budgetPerPerson: currentBudgetPerPerson,
+    totalBudget: currentTotalBudget
+  });
+  const otherOptions = options.filter((candidate) => candidate.optionId !== option.optionId);
+  const lowestOtherTotal = otherOptions.length
+    ? Math.min(...otherOptions.map((candidate) => Number(candidate.estimatedTotal || 0)))
+    : Infinity;
+  if (rebuilt.planLabel?.startsWith("Cheapest") && rebuilt.estimatedTotal > lowestOtherTotal) {
+    rebuilt.planLabel = rebuilt.strategy === "one_kitchen" ? "One kitchen + swap" : "Updated plan";
+    rebuilt.planLabelDetail = `Was cheapest · now ₹${rebuilt.estimatedTotal} total`;
+  }
+  if (rebuilt.budgetPerPerson && rebuilt.budgetPerPerson !== currentBudgetPerPerson) {
+    session.budgetPerPerson = rebuilt.budgetPerPerson;
+    session.totalBudget = rebuilt.totalBudget;
+    if (session.recommendation.request) {
+      session.recommendation.request.budgetPerPerson = rebuilt.budgetPerPerson;
+      session.recommendation.request.totalBudget = rebuilt.totalBudget;
+    }
+  }
+  session.recommendation.options = options.map((candidate) =>
+    candidate.optionId === option.optionId ? rebuilt : candidate
+  );
+  session.recommendation.supersededPlans = [
+    ...(session.recommendation.supersededPlans || []),
+    option
+  ].slice(-10);
+  session.selectedOptionId = rebuilt.optionId;
+  session.updatedAt = nowIso();
+  await saveGroupSession(session);
+  await logAudit("group_swap_applied", {
+    sessionId: session.sessionId,
+    optionId: rebuilt.optionId,
+    participantIdHash: safeActor(suggestion.participantId)
+  });
+  return privateSessionView(session);
+}
+
+export function validatePlanAssignmentsForSubmissions(option, submissions = {}) {
+  for (const assignment of option?.planAssignments || []) {
+    const submission = submissions[assignment.participantId];
+    if (!submission) continue;
+    if (assignment.item && !participantItemCompatible(assignment.item, submission)) {
+      const error = new Error(`Selected plan breaks a hard dietary rule for ${assignment.participantId}`);
+      error.status = 409;
+      throw error;
+    }
+    if (assignment.product && !participantProductCompatible(assignment.product, submission)) {
+      const error = new Error(`Selected plan breaks an allergy rule for ${assignment.participantId}`);
+      error.status = 409;
+      throw error;
+    }
+  }
+  return true;
 }
 
 export async function getGroupSessionView(args = {}) {
@@ -275,6 +390,10 @@ export function publicSessionView(session) {
       items: option.items.map((item) => ({ name: item.name, quantity: item.quantity })),
       splitOrder: option.splitOrder || false,
       foodSources: option.foodSources,
+      planLabel: option.planLabel,
+      planLabelDetail: option.planLabelDetail,
+      strategy: option.strategy,
+      tradeoffs: option.tradeoffs,
       // Same key ("coverage") as the full recommendation.options object
       // (available to the manager/creator via privateSessionView) so
       // clients can decode one shape regardless of which view they got -
@@ -283,8 +402,14 @@ export function publicSessionView(session) {
       coverage: option.coverage
         ? {
             totalParticipants: option.coverage.totalParticipants,
+            coveredCount: option.coverage.coveredCount,
+            instamartOnlyCount: option.coverage.instamartOnlyCount,
+            needsSwapCount: option.coverage.needsSwapCount,
+            noSafeMatchCount: option.coverage.noSafeMatchCount,
+            noReplyCount: option.coverage.noReplyCount,
             satisfiedCount: option.coverage.satisfiedCount,
-            compromiseCount: option.coverage.compromiseCount
+            compromiseCount: option.coverage.compromiseCount,
+            headline: option.coverage.headline
           }
         : undefined
     })),
@@ -301,9 +426,113 @@ function privateSessionView(session) {
     coManagerIds: session.coManagerIds,
     submissions: Object.values(session.submissions),
     recommendation: session.recommendation,
+    planSummaries: buildPlanSummariesForSession(session),
     cart: session.cart,
     mealMemoryEntry: session.mealMemoryEntry
   };
+}
+
+function buildPlanSummariesForSession(session) {
+  const options = session.recommendation?.options || [];
+  return Object.fromEntries(
+    options.map((option) => [option.optionId, buildPlanSummaries(session, option)])
+  );
+}
+
+function buildPlanSummaries(session, option) {
+  return {
+    teamSafe: buildTeamSafeSummary(session, option),
+    manager: buildManagerSummary(session, option)
+  };
+}
+
+function buildTeamSafeSummary(session, option) {
+  const coverage = option?.coverage;
+  if (!coverage) return "";
+  const lines = [];
+  lines.push(`Team lunch plan · ${option.planLabel || "Plan"}${option.planLabelDetail ? ` (${option.planLabelDetail})` : ""}`);
+  lines.push(`Coverage: ${coverage.headline || `${coverage.coveredCount} of ${coverage.totalParticipants} covered`}`);
+  const sources = (option.foodSources || []).map((source) => source.restaurantName);
+  const fulfilment = sources.length > 1
+    ? `Split across ${sources.length} kitchens (${sources.join(", ")})`
+    : sources[0]
+      ? `One kitchen (${sources[0]})`
+      : "No food items";
+  lines.push(
+    `Plan: ${fulfilment} · ₹${option.estimatedTotal} total · budget ₹${session.totalBudget} (${coverage.withinBudget ? "within" : "over"} budget)`
+  );
+  const food = (option.items || []).map((item) => `${item.quantity}× ${item.name}`).join(" + ");
+  lines.push(`Food: ${food || "None"}`);
+  if ((option.instamartItems || []).length) {
+    lines.push(
+      `Instamart (separate fulfilment): ${option.instamartItems.map((item) => `${item.quantity}× ${item.name}`).join(" + ")}`
+    );
+  }
+  const openItems = [];
+  const swapCount = (coverage.needsSwapCount || 0) + (coverage.noSafeMatchCount || 0);
+  if (swapCount) openItems.push(`${swapCount} ${swapCount === 1 ? "still needs" : "still need"} a safe swap`);
+  if (coverage.instamartOnlyCount) openItems.push(`${coverage.instamartOnlyCount} ${coverage.instamartOnlyCount === 1 ? "is" : "are"} only matched with an Instamart item`);
+  if (coverage.noReplyCount) openItems.push(`${coverage.noReplyCount} ${coverage.noReplyCount === 1 ? "has" : "have"} not replied`);
+  if (openItems.length) lines.push(`Open items: ${openItems.join(" · ")}. Private details stay with the manager.`);
+  lines.push("Cart preview only. Moodish never places an order without confirmation.");
+  return lines.join("\n");
+}
+
+function buildManagerSummary(session, option) {
+  const coverage = option?.coverage;
+  if (!coverage) return "";
+  const lines = [];
+  lines.push(`Team lunch plan · manager copy (private) · ${option.planLabel || "Plan"}`);
+  lines.push(`Coverage: ${coverage.headline || `${coverage.coveredCount} of ${coverage.totalParticipants} covered`}`);
+  lines.push(
+    `Budget: ₹${session.budgetPerPerson} per person · ₹${session.totalBudget} total ceiling · planned ₹${option.estimatedTotal} (${coverage.withinBudget ? "within" : "over"} budget)`
+  );
+  const sources = (option.foodSources || []).map((source) => source.restaurantName);
+  lines.push(`Food kitchens: ${sources.join(", ") || "None"}`);
+  const food = (option.items || []).map((item) => `${item.quantity}× ${item.name}`).join(" + ");
+  lines.push(`Food: ${food || "None"}`);
+  if ((option.instamartItems || []).length) {
+    lines.push(
+      `Instamart (separate fulfilment): ${option.instamartItems.map((item) => `${item.quantity}× ${item.name}`).join(" + ")}`
+    );
+  }
+  lines.push("Per person:");
+  for (const person of coverage.participants || []) {
+    const where =
+      person.source === "instamart"
+        ? " [Instamart]"
+        : person.restaurantName
+          ? ` (${person.restaurantName})`
+          : "";
+    lines.push(
+      `- ${person.participantId} — asked for “${person.request}” — ${person.statusLabel || person.status}: ${person.matchedItem || "no dish"}${where}`
+    );
+    if (person.rules?.length) {
+      const checks = person.rules
+        .map((rule) => `${rule.label} ${rule.pass === true ? "✓" : rule.pass === false ? "✗" : "—"} (${rule.detail})`)
+        .join("; ");
+      lines.push(`  Rule receipt: ${checks}`);
+    } else {
+      lines.push("  Rule receipt: no hard rules listed");
+    }
+  }
+  if ((option.appliedSwaps || []).length) {
+    lines.push("Swaps applied:");
+    for (const swap of option.appliedSwaps) {
+      const fromName = swap.from?.name || "default serving";
+      const delta = Number(swap.priceDelta || 0);
+      const deltaText = delta ? `, ${delta > 0 ? "+" : ""}₹${delta}` : "";
+      lines.push(`- ${swap.participantId}: ${fromName} → ${swap.to?.name} (${swap.type}${deltaText})`);
+    }
+  }
+  if ((option.swapSuggestions || []).length) {
+    lines.push("Suggested swaps:");
+    for (const suggestion of option.swapSuggestions.slice(0, 4)) {
+      lines.push(`- ${suggestion.message}`);
+    }
+  }
+  lines.push("Cart preview only. Moodish never places an order without confirmation.");
+  return lines.join("\n");
 }
 
 function aggregatePreferences(session) {

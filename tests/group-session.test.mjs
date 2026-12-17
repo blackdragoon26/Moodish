@@ -151,8 +151,11 @@ test("group coverage uses Instamart for fruit and carries it into final cart pre
   const ranked = await tools.rank_group_meal({ sessionId: created.sessionId, actorId: "coverage-manager" });
   const top = ranked.recommendation.options[0];
   const fruitCoverage = top.coverage.participants.find((participant) => participant.participantId === "fruit-person");
-  assert.equal(top.coverage.satisfiedCount, 2);
+  assert.equal(top.coverage.coveredCount, 1);
+  assert.equal(top.coverage.instamartOnlyCount, 1);
+  assert.equal(top.coverage.satisfiedCount, 1);
   assert.equal(top.coverage.compromiseCount, 0);
+  assert.equal(fruitCoverage.status, "instamart_only");
   assert.equal(fruitCoverage.source, "instamart");
   assert.match(fruitCoverage.matchedItem, /fruit/i);
   assert.ok(top.instamartItems.some((item) => /fruit/i.test(item.name)));

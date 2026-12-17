@@ -326,7 +326,29 @@
           <section id="groupResults" class="surface group-results hidden">
             <div class="surface-head"><span>03</span><div><h3>Approve the enterprise plan</h3><p>Coverage, budget, quantities, and trade-offs are visible before any cart change.</p></div></div>
             <div id="groupNextStep" class="group-next-step"></div>
-            <div id="groupOptions" class="options"></div>
+            <section id="groupCoverageBoard" class="coverage-board hidden" aria-live="polite">
+              <div class="coverage-board-head">
+                <div>
+                  <p class="kicker">Team fit</p>
+                  <h4 id="coverageHeadline">Coverage board</h4>
+                  <p id="coverageSubline" class="coverage-subline"></p>
+                </div>
+                <div class="summary-actions">
+                  <button id="copyTeamSummary" class="outline-button" type="button">Copy team-safe summary</button>
+                  <button id="copyManagerSummary" class="outline-button" type="button">Copy manager summary</button>
+                </div>
+              </div>
+              <div id="coveragePeople" class="coverage-board-list"></div>
+              <section id="coverageSwaps" class="swap-panel hidden">
+                <div class="swap-panel-head"><strong>Make it fit</strong><small>Only swaps that keep every hard rule and the budget are shown.</small></div>
+                <div id="coverageSwapList" class="swap-list"></div>
+              </section>
+              <details id="ruleReceiptDetails" class="rule-receipt hidden">
+                <summary>Rule receipt (private to managers)</summary>
+                <div id="ruleReceipt"></div>
+              </details>
+            </section>
+            <div id="groupOptions" class="options group-plans"></div>
             <section id="groupAddOnPanel" class="group-addon-panel hidden">
               <div><p class="kicker">Optional Instamart round</p><h4>Drinks for everyone?</h4><small>Moodish suggests one team-wide drink only when it fits the remaining group budget. This stays a separate Instamart fulfilment.</small></div>
               <div id="groupAddOnOptions"></div>

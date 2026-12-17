@@ -230,6 +230,7 @@ export async function handleAgentRequest(req, res) {
           rank: "rank_group_meal",
           vote: "vote_group_option",
           select: "select_group_option",
+          "apply-swap": "apply_group_swap",
           "confirm-cart": "confirm_group_cart",
           cancel: "cancel_group_meal_session"
         };
@@ -238,7 +239,7 @@ export async function handleAgentRequest(req, res) {
           if (["preferences", "vote"].includes(action)) {
             body.bypassInvitePasscode = Boolean(optionalGroupIdentity(req, sessionId));
           }
-          if (["rank", "select", "confirm-cart", "cancel"].includes(action)) {
+          if (["rank", "select", "apply-swap", "confirm-cart", "cancel"].includes(action)) {
             body.actorId = requireGroupIdentity(req, sessionId).actorId;
           }
           return send(res, 200, await tools[toolName](body));

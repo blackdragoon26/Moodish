@@ -225,7 +225,7 @@ export async function planOfficeLunch({ request, teamProfile, swiggy, ai }) {
     requiresVegOption: Number(request.vegCount || 0) > 0,
     requiresNonVegOption: Number(request.nonVegCount || 0) > 0,
     matchTypes: new Map()
-  }).slice(0, 3);
+  }).slice(0, participantPreferences.length ? 6 : 3);
   const baseOptions = await Promise.all(
     ranked.map((restaurant) =>
       optionFromRestaurant(restaurant, swiggy, totalBudget, headcount, {
@@ -261,7 +261,31 @@ export async function planOfficeLunch({ request, teamProfile, swiggy, ai }) {
         )
       ).sort(compareCoveragePlans)
     : baseOptions;
-  const options = coverageOptions.map((option) => ({
+  const singleKitchenPlans = participantPreferences.length
+    ? await Promise.all(
+        ranked.slice(0, 3).map((restaurant) => {
+          const base = baseOptions.find((option) => option.restaurantId === restaurant.id);
+          const primaryRestaurant =
+            candidates.find((candidate) => candidate.id === restaurant.id) || {
+              ...restaurant,
+              items: base?.items || []
+            };
+          return buildSingleKitchenPlan({
+            baseOption: base || { ...restaurant, optionId: `${restaurant.id}_single` },
+            primaryRestaurant,
+            participants: participantPreferences,
+            headcount,
+            budgetPerPerson,
+            totalBudget,
+            suggestionCandidates: coverageCandidates
+          });
+        })
+      )
+    : [];
+  const chosenPlans = participantPreferences.length
+    ? selectOfficePlans(coverageOptions, singleKitchenPlans)
+    : baseOptions;
+  const options = chosenPlans.map((option) => ({
     ...option,
     groupAddOns: addOns
       .map((item) => ({
@@ -324,6 +348,23 @@ export async function planOfficeLunch({ request, teamProfile, swiggy, ai }) {
   return run;
 }
 
+const STATUS_LABELS = {
+  covered: "Covered",
+  instamart_only: "Instamart only",
+  needs_swap: "Needs a swap",
+  no_safe_match: "No safe match",
+  no_reply: "No reply yet"
+};
+
+const RULE_LABELS = {
+  veg: "Veg",
+  vegan: "Vegan",
+  jain: "Jain",
+  "no-onion-garlic": "No onion or garlic",
+  "high-protein": "High protein",
+  "low-carb": "Low carb"
+};
+
 async function buildParticipantCoveragePlan({
   option,
   candidates,
@@ -347,7 +388,7 @@ async function buildParticipantCoveragePlan({
       assignments.push({
         participantId: participant.participantId,
         request: participant.mood || "No specific craving",
-        status: "satisfied",
+        status: "covered",
         source: "food",
         restaurantId: exactFood.restaurant.id,
         restaurantName: exactFood.restaurant.name,
@@ -370,7 +411,7 @@ async function buildParticipantCoveragePlan({
       assignments.push({
         participantId: participant.participantId,
         request: participant.mood || "No specific craving",
-        status: "satisfied",
+        status: "instamart_only",
         source: "instamart",
         product: instamartMatch,
         note: `${instamartMatch.name} is available through a separate Instamart fulfilment`
@@ -382,7 +423,7 @@ async function buildParticipantCoveragePlan({
     assignments.push({
       participantId: participant.participantId,
       request: participant.mood || "No specific craving",
-      status: "compromise",
+      status: fallback ? "needs_swap" : "no_safe_match",
       source: fallback ? "food" : "unavailable",
       restaurantId: fallback ? primaryRestaurant.id : undefined,
       restaurantName: fallback ? primaryRestaurant.name : undefined,
@@ -394,12 +435,13 @@ async function buildParticipantCoveragePlan({
   }
 
   const unanswered = Math.max(0, headcount - participants.length);
-  const defaultItem = option.items[0];
+  const defaultItem =
+    (option.items || []).find((item) => !isAccompanimentOnly(item, { intentTags: [] })) || option.items?.[0];
   for (let index = 0; index < unanswered && defaultItem; index += 1) {
     assignments.push({
       participantId: `Awaiting response ${index + 1}`,
       request: "No response received",
-      status: "unanswered",
+      status: "no_reply",
       source: "food",
       restaurantId: option.restaurantId,
       restaurantName: option.restaurantName,
@@ -408,21 +450,211 @@ async function buildParticipantCoveragePlan({
     });
   }
 
-  const foodItems = groupFoodAssignments(assignments);
-  const instamartItems = groupInstamartAssignments(assignments);
+  const plan = finalizeCoveragePlan({
+    optionId: `${option.optionId}_coverage`,
+    baseOption: option,
+    assignments,
+    participants,
+    headcount,
+    budgetPerPerson,
+    totalBudget
+  });
+  plan.swapSuggestions = generateSwapSuggestions({
+    option: plan,
+    assignments: plan.planAssignments,
+    participants,
+    headcount,
+    budgetPerPerson,
+    totalBudget,
+    candidates: nearbyRestaurants
+  });
+  return plan;
+}
+
+function buildSingleKitchenPlan({
+  baseOption,
+  primaryRestaurant,
+  participants,
+  headcount,
+  budgetPerPerson,
+  totalBudget,
+  suggestionCandidates = []
+}) {
+  const menuItems = primaryRestaurant?.items || [];
+  const assignments = [];
+  for (const participant of participants) {
+    const match = menuItems.find(
+      (item) =>
+        Number(item.price || 0) <= budgetPerPerson &&
+        participantCravingFoodMatch(item, participant)
+    );
+    if (match) {
+      assignments.push({
+        participantId: participant.participantId,
+        request: participant.mood || "No specific craving",
+        status: "covered",
+        source: "food",
+        restaurantId: primaryRestaurant.id,
+        restaurantName: primaryRestaurant.name,
+        item: match,
+        note: `Matched at ${primaryRestaurant.name} only`
+      });
+      continue;
+    }
+    const fallback = findCompatibleFallback(menuItems, participant, budgetPerPerson);
+    assignments.push({
+      participantId: participant.participantId,
+      request: participant.mood || "No specific craving",
+      status: fallback ? "needs_swap" : "no_safe_match",
+      source: fallback ? "food" : "unavailable",
+      restaurantId: fallback ? primaryRestaurant.id : undefined,
+      restaurantName: fallback ? primaryRestaurant.name : undefined,
+      item: fallback || undefined,
+      note: fallback
+        ? `One-kitchen plan: ${fallback.name} is a dietary-safe fallback; no single dish at ${primaryRestaurant.name} matched “${participant.mood}”`
+        : `One-kitchen plan: no dish at ${primaryRestaurant.name} safely satisfies this request`
+    });
+  }
+  const unanswered = Math.max(0, headcount - participants.length);
+  const defaultItem = menuItems[0];
+  for (let index = 0; index < unanswered && defaultItem; index += 1) {
+    assignments.push({
+      participantId: `Awaiting response ${index + 1}`,
+      request: "No response received",
+      status: "no_reply",
+      source: "food",
+      restaurantId: primaryRestaurant.id,
+      restaurantName: primaryRestaurant.name,
+      item: defaultItem,
+      note: "A default serving is reserved; the manager should review this before approval"
+    });
+  }
+  const optionId = baseOption.optionId ? `${baseOption.optionId}_single` : `${primaryRestaurant.id}_single`;
+  const plan = finalizeCoveragePlan({
+    optionId,
+    baseOption: { ...baseOption, restaurantId: primaryRestaurant.id, restaurantName: primaryRestaurant.name, cuisine: primaryRestaurant.cuisine, rating: primaryRestaurant.rating, distanceKm: primaryRestaurant.distanceKm },
+    assignments,
+    participants,
+    headcount,
+    budgetPerPerson,
+    totalBudget,
+    singleKitchen: true
+  });
+  plan.swapSuggestions = generateSwapSuggestions({
+    option: plan,
+    assignments: plan.planAssignments,
+    participants,
+    headcount,
+    budgetPerPerson,
+    totalBudget,
+    candidates: [primaryRestaurant, ...suggestionCandidates.filter((candidate) => candidate.id !== primaryRestaurant.id)]
+  });
+  return plan;
+}
+
+function selectOfficePlans(coverageOptions = [], singleKitchenOptions = []) {
+  const rankedPlans = [...coverageOptions].sort(compareCoveragePlans);
+  const seen = new Set();
+  const plans = [];
+  const add = (option, strategy, planLabel, planLabelDetail) => {
+    if (!option || plans.length >= 3) return false;
+    const signature = planSignature(option);
+    if (seen.has(signature)) return false;
+    seen.add(signature);
+    plans.push({ ...option, strategy, planLabel, planLabelDetail });
+    return true;
+  };
+  const best = rankedPlans[0];
+  add(best, "best_match", "Best match", "Most people fully covered");
+  const sortedSingleKitchen = [...singleKitchenOptions].sort(compareCoveragePlans);
+  const allPool = [best, ...rankedPlans, ...sortedSingleKitchen].filter(Boolean);
+  const cheapestOverall = [...allPool].sort(
+    (a, b) => Number(a.estimatedTotal || 0) - Number(b.estimatedTotal || 0) || compareCoveragePlans(a, b)
+  )[0];
+  const cheapestIsBest = cheapestOverall && best && planSignature(cheapestOverall) === planSignature(best);
+  if (cheapestOverall && !cheapestIsBest) {
+    if (cheapestOverall.strategy === "one_kitchen" || sortedSingleKitchen.includes(cheapestOverall)) {
+      add(cheapestOverall, "one_kitchen", "Cheapest · one kitchen", "Lowest total cost, single Food restaurant; may need more swaps");
+    } else {
+      add(cheapestOverall, "cheapest", "Cheapest", "Lowest total cost");
+    }
+  }
+  const oneKitchen = sortedSingleKitchen.find((option) => !seen.has(planSignature(option)));
+  if (oneKitchen) add(oneKitchen, "one_kitchen", "One kitchen", "Single Food restaurant; may need more swaps");
+  if (plans.length < 2) {
+    for (const option of rankedPlans) {
+      if (plans.length >= 2) break;
+      add(option, "alternative", "Alternative", "Different restaurant mix");
+    }
+  }
+  return plans;
+}
+
+function planSignature(option) {
+  const food = (option.items || [])
+    .map((item) => `${item.restaurantId}:${item.itemId}:${item.quantity}`)
+    .sort()
+    .join("|");
+  const instamart = (option.instamartItems || [])
+    .map((item) => `${item.productId}:${item.quantity}`)
+    .sort()
+    .join("|");
+  return `${food}#${instamart}`;
+}
+
+function finalizeCoveragePlan({
+  optionId,
+  baseOption,
+  assignments,
+  participants = [],
+  headcount,
+  budgetPerPerson,
+  totalBudget,
+  singleKitchen = false
+}) {
+  const participantById = new Map((participants || []).map((participant) => [participant.participantId, participant]));
+  const finalizedAssignments = assignments.map((assignment) => ({
+    ...assignment,
+    statusLabel: STATUS_LABELS[assignment.status] || assignment.status,
+    rules: buildParticipantRuleChecks(participantById.get(assignment.participantId), assignment)
+  }));
+  const foodItems = groupFoodAssignments(finalizedAssignments);
+  const instamartItems = groupInstamartAssignments(finalizedAssignments);
   const foodSources = uniqueFoodSources(foodItems);
   const foodTotal = foodItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
   const instamartTotal = instamartItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
-  const compromiseCount = assignments.filter((assignment) => assignment.status === "compromise").length;
-  const satisfiedCount = assignments.filter((assignment) => assignment.status === "satisfied").length;
-  const withinBudget = foodTotal + instamartTotal <= totalBudget;
+  const totalParticipants = finalizedAssignments.length;
+  const coveredCount = finalizedAssignments.filter((assignment) => assignment.status === "covered").length;
+  const instamartOnlyCount = finalizedAssignments.filter((assignment) => assignment.status === "instamart_only").length;
+  const needsSwapCount = finalizedAssignments.filter((assignment) => assignment.status === "needs_swap").length;
+  const noSafeMatchCount = finalizedAssignments.filter((assignment) => assignment.status === "no_safe_match").length;
+  const noReplyCount = finalizedAssignments.filter((assignment) => assignment.status === "no_reply").length;
+  const estimatedTotal = foodTotal + instamartTotal;
+  const withinBudget = estimatedTotal <= totalBudget;
   const splitOrder = foodSources.length > 1;
   const usesInstamart = instamartItems.length > 0;
+  const unmetCount = needsSwapCount + noSafeMatchCount + instamartOnlyCount + noReplyCount;
+  const matchType =
+    coveredCount === totalParticipants && totalParticipants > 0
+      ? splitOrder || usesInstamart
+        ? "full_coverage_split"
+        : "full_coverage"
+      : needsSwapCount + noSafeMatchCount > 0
+        ? "compromise"
+        : "partial_coverage";
+  const headline = coverageHeadline({
+    coveredCount,
+    totalParticipants,
+    needsSwapCount,
+    noSafeMatchCount,
+    instamartOnlyCount,
+    noReplyCount
+  });
 
   return {
-    ...option,
-    optionId: `${option.optionId}_coverage`,
-    cuisine: splitOrder ? `${option.cuisine} · split fulfilment` : option.cuisine,
+    ...baseOption,
+    optionId,
+    cuisine: splitOrder ? `${baseOption.cuisine} · split fulfilment` : baseOption.cuisine,
     items: foodItems,
     instamartItems,
     foodSources,
@@ -430,31 +662,41 @@ async function buildParticipantCoveragePlan({
     usesInstamart,
     foodTotal,
     instamartTotal,
-    estimatedTotal: foodTotal + instamartTotal,
-    matchType:
-      compromiseCount > 0
-        ? "compromise"
-        : splitOrder || usesInstamart
-          ? "full_coverage_split"
-          : "full_coverage",
+    estimatedTotal,
+    matchType,
     coverage: {
-      totalParticipants: assignments.length,
-      satisfiedCount,
-      compromiseCount,
-      unansweredCount: assignments.filter((assignment) => assignment.status === "unanswered").length,
+      totalParticipants,
+      coveredCount,
+      instamartOnlyCount,
+      needsSwapCount,
+      noSafeMatchCount,
+      noReplyCount,
+      satisfiedCount: coveredCount,
+      compromiseCount: needsSwapCount + noSafeMatchCount,
+      unansweredCount: noReplyCount,
       withinBudget,
-      participants: assignments.map(({ item, product, ...assignment }) => ({
+      headline,
+      participants: finalizedAssignments.map(({ item, product, ...assignment }) => ({
         ...assignment,
         matchedItem: item?.name || product?.name || null
       }))
     },
+    planAssignments: finalizedAssignments.map((assignment) => ({
+      ...assignment,
+      item: assignment.item ? { ...assignment.item } : undefined,
+      product: assignment.product ? { ...assignment.product } : undefined
+    })),
     reasons: [
-      `${satisfiedCount}/${assignments.length} participant requests matched`,
+      `${coveredCount}/${totalParticipants} participants fully covered`,
       splitOrder ? `${foodSources.length} restaurants are required` : `One restaurant covers the Food order`,
       usesInstamart ? `Instamart supplies ${instamartItems.map((item) => item.name).join(", ")}` : null
     ].filter(Boolean),
     tradeoffs: [
-      compromiseCount ? `${compromiseCount} participant request${compromiseCount === 1 ? "" : "s"} need a disclosed compromise` : null,
+      singleKitchen && !splitOrder ? "Single-kitchen plan may need more swaps" : null,
+      needsSwapCount ? `${needsSwapCount} participant request${needsSwapCount === 1 ? "" : "s"} ${needsSwapCount === 1 ? "needs" : "need"} a swap` : null,
+      noSafeMatchCount ? `${noSafeMatchCount} participant request${noSafeMatchCount === 1 ? "" : "s"} ${noSafeMatchCount === 1 ? "has" : "have"} no safe match` : null,
+      instamartOnlyCount ? `${instamartOnlyCount} participant only gets an Instamart item` : null,
+      noReplyCount ? `${noReplyCount} participant${noReplyCount === 1 ? " has" : "s have"} not replied` : null,
       splitOrder ? "Multiple Food fulfilments are required" : null,
       usesInstamart ? "Instamart is a separate fulfilment" : null,
       withinBudget ? "Within the group budget ceiling" : "Above the group budget ceiling"
@@ -462,13 +704,348 @@ async function buildParticipantCoveragePlan({
   };
 }
 
+function coverageHeadline({ coveredCount, totalParticipants, needsSwapCount, noSafeMatchCount, instamartOnlyCount, noReplyCount }) {
+  const parts = [];
+  if (needsSwapCount) parts.push(`${needsSwapCount} ${needsSwapCount === 1 ? "needs" : "need"} a swap`);
+  if (noSafeMatchCount) parts.push(`${noSafeMatchCount} no safe match`);
+  if (instamartOnlyCount) parts.push(`${instamartOnlyCount} Instamart only`);
+  if (noReplyCount) parts.push(`${noReplyCount} no reply`);
+  return `${coveredCount} of ${totalParticipants} covered${parts.length ? ` · ${parts.join(" · ")}` : ""}`;
+}
+
+function buildParticipantRuleChecks(participant, assignment) {
+  if (!participant) return [];
+  const checks = [];
+  const item = assignment.item;
+  const product = assignment.product;
+  const tags = item?.tags || [];
+  const text = [item?.name || product?.name || "", ...(item?.tags || []), ...(product?.tags || [])].join(" ").toLowerCase();
+  const isInstamart = !item && Boolean(product);
+  const labelForRule = (rule) => RULE_LABELS[rule] || rule;
+  const pushDietCheck = (rule, pass, detail) => {
+    checks.push({ rule, label: labelForRule(rule), pass, detail });
+  };
+  if (participant.dietMode === "veg") {
+    if (isInstamart) pushDietCheck("veg", null, "Instamart item: diet tag is not available");
+    else {
+      const pass = !tags.includes("non-veg") && !tags.includes("egg");
+      pushDietCheck("veg", pass, pass ? "Veg item" : "Item is non-veg or contains egg");
+    }
+  }
+  if (participant.dietMode === "non_veg") {
+    if (isInstamart) pushDietCheck("non-veg", null, "Instamart item: diet tag is not available");
+    else {
+      const pass = tags.includes("non-veg");
+      pushDietCheck("non-veg", pass, pass ? "Non-veg item" : "Item is not a meat dish");
+    }
+  }
+  for (const rule of participant.dietaryRules || []) {
+    if (isInstamart) {
+      pushDietCheck(rule, null, "Instamart item: diet tag is not available");
+      continue;
+    }
+    let pass = true;
+    if (rule === "vegan") pass = tags.includes("vegan");
+    else if (rule === "veg") pass = !tags.includes("non-veg") && !tags.includes("egg");
+    else if (rule === "no-onion-garlic") pass = tags.includes("no-onion-garlic");
+    else pass = tags.includes(rule);
+    pushDietCheck(rule, pass, pass ? `${item?.name || "Item"} carries the ${rule} tag` : `${item?.name || "Item"} does not carry the ${rule} tag`);
+  }
+  for (const allergy of participant.allergies || []) {
+    const pass = !text.includes(String(allergy).toLowerCase());
+    checks.push({
+      rule: `allergy:${allergy}`,
+      label: `Allergy: ${allergy}`,
+      pass,
+      detail: pass ? `No ${allergy} in item name or tags` : `${allergy} found in item name or tags`
+    });
+  }
+  return checks;
+}
+
 function compareCoveragePlans(a, b) {
+  const aUnmet = (a.coverage?.needsSwapCount || 0) + (a.coverage?.noSafeMatchCount || 0) + (a.coverage?.instamartOnlyCount || 0) + (a.coverage?.noReplyCount || 0);
+  const bUnmet = (b.coverage?.needsSwapCount || 0) + (b.coverage?.noSafeMatchCount || 0) + (b.coverage?.instamartOnlyCount || 0) + (b.coverage?.noReplyCount || 0);
   return (
-    (b.coverage?.satisfiedCount || 0) - (a.coverage?.satisfiedCount || 0) ||
-    (a.coverage?.compromiseCount || 0) - (b.coverage?.compromiseCount || 0) ||
+    (b.coverage?.coveredCount || 0) - (a.coverage?.coveredCount || 0) ||
+    aUnmet - bUnmet ||
     Number(a.estimatedTotal || 0) - Number(b.estimatedTotal || 0) ||
     Number(b.score || 0) - Number(a.score || 0)
   );
+}
+
+const SWAP_TYPE_RANK = { swap_item: 0, add_kitchen: 1, raise_budget: 2, safe_alternative: 3 };
+
+function generateSwapSuggestions({
+  option,
+  assignments,
+  participants,
+  headcount,
+  budgetPerPerson,
+  totalBudget,
+  candidates = []
+}) {
+  const byId = new Map((participants || []).map((participant) => [participant.participantId, participant]));
+  const includedRestaurants = new Set((option.foodSources || []).map((source) => source.restaurantId));
+  const suggestions = [];
+  for (const assignment of assignments) {
+    if (!["needs_swap", "no_safe_match", "instamart_only"].includes(assignment.status)) continue;
+    const participant = byId.get(assignment.participantId);
+    if (!participant) continue;
+    const currentItem = assignment.item || assignment.product;
+    const currentPrice = Number(currentItem?.price || 0);
+    const currentRelevance = assignment.item ? participantCravingRelevance(assignment.item, participant.mood) : 0;
+    const optionsForPerson = [];
+    for (const restaurant of candidates) {
+      for (const item of restaurant.items || []) {
+        if (!participantItemCompatible(item, participant)) continue;
+        const cravingMatch = participantCravingFoodMatch(item, participant);
+        const relevance = participantCravingRelevance(item, participant.mood);
+        const accompaniment = isAccompanimentOnly(item, { intentTags: [] });
+        if (accompaniment && !cravingMatch) continue;
+        if (assignment.status === "instamart_only" && !cravingMatch) continue;
+        if (!cravingMatch && relevance < currentRelevance) continue;
+        if (assignment.item && assignment.item.itemId === item.itemId && assignment.restaurantId === restaurant.id) continue;
+        const sameKitchen = restaurant.id === assignment.restaurantId || includedRestaurants.has(restaurant.id);
+        let type;
+        if (cravingMatch && Number(item.price || 0) <= budgetPerPerson) type = sameKitchen ? "swap_item" : "add_kitchen";
+        else if (cravingMatch && Number(item.price || 0) > budgetPerPerson) type = "raise_budget";
+        else type = "safe_alternative";
+        const coversParticipant = cravingMatch;
+        const nextStatus = coversParticipant ? "covered" : "needs_swap";
+        const priceDelta = Number(item.price || 0) - currentPrice;
+        const newEstimatedTotal = option.estimatedTotal + priceDelta;
+        const newBudgetPerPerson = type === "raise_budget" ? Number(item.price || 0) : budgetPerPerson;
+        const newTotalBudget = type === "raise_budget" ? Number(item.price || 0) * headcount : totalBudget;
+        const countsAfter = countsAfterAssignmentChange(option.coverage, assignment.status, nextStatus);
+        const suggestion = {
+          suggestionId: `swap:${option.optionId}:${assignment.participantId}:${item.itemId}`,
+          participantId: assignment.participantId,
+          mood: participant.mood || "",
+          type,
+          coversParticipant,
+          from: currentItem
+            ? {
+                itemId: assignment.item?.itemId || null,
+                productId: assignment.product?.productId || null,
+                name: currentItem.name,
+                price: currentPrice,
+                restaurantName: assignment.restaurantName || "Instamart",
+                source: assignment.source
+              }
+            : null,
+          to: {
+            itemId: item.itemId,
+            name: item.name,
+            price: Number(item.price || 0),
+            restaurantId: restaurant.id,
+            restaurantName: restaurant.name,
+            item: { ...item }
+          },
+          priceDelta,
+          newEstimatedTotal,
+          withinBudgetAfter: newEstimatedTotal <= newTotalBudget,
+          budgetIncreasePerPerson: type === "raise_budget" ? Number(item.price || 0) - budgetPerPerson : 0,
+          newBudgetPerPerson,
+          coveredAfter: countsAfter.coveredCount,
+          headlineAfter: coverageHeadline(countsAfter)
+        };
+        suggestion.message = swapSuggestionMessage(suggestion, participant.mood);
+        optionsForPerson.push(suggestion);
+      }
+    }
+    optionsForPerson.sort(
+      (a, b) =>
+        Number(b.coversParticipant) - Number(a.coversParticipant) ||
+        SWAP_TYPE_RANK[a.type] - SWAP_TYPE_RANK[b.type] ||
+        a.priceDelta - b.priceDelta ||
+        a.to.name.localeCompare(b.to.name)
+    );
+    const seenTargets = new Set();
+    let addedForPerson = 0;
+    for (const suggestion of optionsForPerson) {
+      if (addedForPerson >= 2 || suggestions.length >= 6) break;
+      const key = `${suggestion.type === "safe_alternative" ? "safe" : "cover"}:${suggestion.to.itemId}`;
+      if (seenTargets.has(key)) continue;
+      seenTargets.add(key);
+      suggestions.push(suggestion);
+      addedForPerson += 1;
+    }
+  }
+  return suggestions;
+}
+
+function countsAfterAssignmentChange(coverage, oldStatus, newStatus) {
+  const counts = {
+    coveredCount: coverage.coveredCount,
+    totalParticipants: coverage.totalParticipants,
+    needsSwapCount: coverage.needsSwapCount,
+    noSafeMatchCount: coverage.noSafeMatchCount,
+    instamartOnlyCount: coverage.instamartOnlyCount,
+    noReplyCount: coverage.noReplyCount
+  };
+  const field = (status) => {
+    if (status === "covered") return "coveredCount";
+    if (status === "needs_swap") return "needsSwapCount";
+    if (status === "no_safe_match") return "noSafeMatchCount";
+    if (status === "instamart_only") return "instamartOnlyCount";
+    if (status === "no_reply") return "noReplyCount";
+    return null;
+  };
+  const oldField = field(oldStatus);
+  const newField = field(newStatus);
+  if (oldField) counts[oldField] = Math.max(0, counts[oldField] - 1);
+  if (newField) counts[newField] += 1;
+  return counts;
+}
+
+function swapSuggestionMessage(suggestion, mood) {
+  const target = `${suggestion.to.name} at ${suggestion.to.restaurantName}`;
+  const delta =
+    suggestion.priceDelta === 0
+      ? "no cost change"
+      : `${suggestion.priceDelta > 0 ? "+" : "-"}₹${Math.abs(suggestion.priceDelta)}`;
+  if (suggestion.type === "raise_budget") {
+    return `Raise budget by ₹${suggestion.budgetIncreasePerPerson} per person (to ₹${suggestion.newBudgetPerPerson}) to cover ${suggestion.participantId} with ${target}.`;
+  }
+  if (suggestion.type === "safe_alternative") {
+    return `${suggestion.participantId} still needs a swap: no exact match nearby; safe alternative is ${target} (${delta}).`;
+  }
+  const kitchenNote = suggestion.type === "add_kitchen" ? " as a second kitchen" : "";
+  return `Swap in ${target}${kitchenNote} for ${suggestion.participantId} (${delta}) — covers their request.`;
+}
+
+export function applySwapToOption({ option, suggestion, participants = [], headcount, budgetPerPerson, totalBudget }) {
+  const assignments = (option.planAssignments || []).map((assignment) => ({ ...assignment }));
+  const index = assignments.findIndex((assignment) => assignment.participantId === suggestion.participantId);
+  if (index === -1) {
+    const error = new Error("The participant for this swap is no longer in the plan");
+    error.status = 409;
+    throw error;
+  }
+  const target = suggestion.to;
+  const newBudgetPerPerson = suggestion.type === "raise_budget" ? Number(suggestion.newBudgetPerPerson) : budgetPerPerson;
+  const newTotalBudget = suggestion.type === "raise_budget" ? Number(suggestion.newBudgetPerPerson) * headcount : totalBudget;
+  const previous = assignments[index];
+  assignments[index] = {
+    participantId: previous.participantId,
+    request: previous.request,
+    status: suggestion.coversParticipant ? "covered" : "needs_swap",
+    source: "food",
+    restaurantId: target.restaurantId,
+    restaurantName: target.restaurantName,
+    item: { ...target.item },
+    note: suggestion.coversParticipant
+      ? `Swapped in ${target.item.name} at ${target.restaurantName}`
+      : `Safe swap to ${target.item.name} at ${target.restaurantName}; still not an exact match`
+  };
+  const version = (option.version || 1) + 1;
+  const rebuilt = finalizeCoveragePlan({
+    optionId: `${option.optionId}_v${version}`,
+    baseOption: {
+      restaurantId: option.restaurantId,
+      restaurantName: option.restaurantName,
+      cuisine: option.cuisine,
+      rating: option.rating,
+      distanceKm: option.distanceKm,
+      score: option.score,
+      matchType: option.matchType
+    },
+    assignments,
+    participants,
+    headcount,
+    budgetPerPerson: newBudgetPerPerson,
+    totalBudget: newTotalBudget,
+    singleKitchen: option.strategy === "one_kitchen"
+  });
+  rebuilt.version = version;
+  rebuilt.parentOptionId = option.optionId;
+  rebuilt.strategy = option.strategy;
+  rebuilt.appliedSwaps = [
+    ...(option.appliedSwaps || []),
+    {
+      suggestionId: suggestion.suggestionId,
+      participantId: suggestion.participantId,
+      type: suggestion.type,
+      from: suggestion.from,
+      to: suggestion.to,
+      priceDelta: suggestion.priceDelta,
+      budgetIncreasePerPerson: suggestion.budgetIncreasePerPerson || 0
+    }
+  ];
+  const baseLabel = String(option.planLabel || "Plan").replace(/ \+ swap$/, "");
+  if (option.strategy === "one_kitchen" && rebuilt.splitOrder) {
+    rebuilt.planLabel = "One kitchen + swap";
+    rebuilt.planLabelDetail = `Updated with a swap · now split across ${rebuilt.foodSources.length} kitchens`;
+  } else if (option.strategy === "one_kitchen") {
+    rebuilt.planLabel = `${baseLabel} + swap`;
+    rebuilt.planLabelDetail = "Updated with a swap · still one kitchen";
+  } else {
+    rebuilt.planLabel = `${baseLabel} + swap`;
+    rebuilt.planLabelDetail = `Updated with a swap · ${rebuilt.coverage.headline}`;
+  }
+  rebuilt.budgetPerPerson = newBudgetPerPerson;
+  rebuilt.totalBudget = newTotalBudget;
+  rebuilt.groupAddOns = (option.groupAddOns || []).filter(
+    (item) => rebuilt.estimatedTotal + Number(item.groupTotal || 0) <= newTotalBudget
+  );
+  rebuilt.swapSuggestions = refreshSwapSuggestions({
+    previous: option.swapSuggestions || [],
+    applied: suggestion,
+    rebuilt,
+    headcount,
+    newBudgetPerPerson,
+    newTotalBudget
+  });
+  return rebuilt;
+}
+
+function refreshSwapSuggestions({ previous, applied, rebuilt, headcount, newBudgetPerPerson, newTotalBudget }) {
+  const suggestions = [];
+  for (const suggestion of previous) {
+    if (suggestion.suggestionId === applied.suggestionId) continue;
+    const participantView = rebuilt.coverage.participants.find(
+      (participant) => participant.participantId === suggestion.participantId
+    );
+    if (!participantView || participantView.status === "covered") continue;
+    const next = { ...suggestion };
+    if (next.participantId === applied.participantId) {
+      if (next.to.itemId === applied.to.itemId) continue;
+      next.from = {
+        itemId: applied.to.itemId,
+        name: applied.to.name,
+        price: applied.to.price,
+        restaurantName: applied.to.restaurantName,
+        source: "food"
+      };
+      next.priceDelta = Number(next.to.price) - Number(applied.to.price);
+    }
+    const countsAfter = countsAfterAssignmentChange(
+      rebuilt.coverage,
+      participantView.status,
+      next.coversParticipant ? "covered" : "needs_swap"
+    );
+    next.coveredAfter = countsAfter.coveredCount;
+    next.headlineAfter = coverageHeadline(countsAfter);
+    if (next.type === "raise_budget") {
+      const increase = Number(next.to.price) - newBudgetPerPerson;
+      if (increase <= 0) {
+        next.type = "swap_item";
+        next.budgetIncreasePerPerson = 0;
+        next.newBudgetPerPerson = newBudgetPerPerson;
+      } else {
+        next.budgetIncreasePerPerson = increase;
+        next.newBudgetPerPerson = Number(next.to.price);
+      }
+    }
+    next.newEstimatedTotal = rebuilt.estimatedTotal + Number(next.priceDelta || 0);
+    next.withinBudgetAfter =
+      next.newEstimatedTotal <=
+      (next.type === "raise_budget" ? Number(next.newBudgetPerPerson) * headcount : newTotalBudget);
+    next.message = swapSuggestionMessage(next, next.mood);
+    suggestions.push(next);
+  }
+  return suggestions;
 }
 
 function findParticipantFoodMatch(restaurants, participant, budgetPerPerson) {
@@ -476,8 +1053,8 @@ function findParticipantFoodMatch(restaurants, participant, budgetPerPerson) {
     const item = (restaurant.items || []).find(
       (candidate) =>
         Number(candidate.price || 0) <= budgetPerPerson &&
-        participantItemCompatible(candidate, participant) &&
-        participantCravingMatches(candidate, participant.mood)
+        participantCravingMatches(candidate, participant.mood) &&
+        participantCravingFoodMatch(candidate, participant)
     );
     if (item) return { restaurant, item };
   }
@@ -503,9 +1080,9 @@ async function findParticipantInstamartMatch(swiggy, addressId, participant, bud
   return null;
 }
 
-function participantCravingMatches(item, mood) {
+function participantCravingTokens(mood) {
   const normalizedMood = String(mood || "").trim();
-  if (!normalizedMood) return true;
+  if (!normalizedMood) return [];
   const intent = extractMealIntent(normalizedMood);
   const attributeSet = new Set(intent.attributes || []);
   const wanted = new Set(
@@ -518,16 +1095,61 @@ function participantCravingMatches(item, mood) {
         )
   );
   if (!wanted.size) {
-    for (const token of intent.attributes) wanted.add(token);
+    for (const token of intent.attributes || []) wanted.add(token);
   }
+  const cravingSynonyms = {
+    cheesy: ["cheesy", "cheese", "paneer"],
+    comforting: ["comforting", "comfort"],
+    creamy: ["creamy", "cream"],
+    smoky: ["smoky", "smoke"],
+    crunchy: ["crunchy", "crunch"],
+    fruity: ["fruity", "fruit", "fruits"]
+  };
+  for (const token of [...wanted]) {
+    for (const variant of cravingSynonyms[String(token).toLowerCase()] || []) wanted.add(variant);
+  }
+  return [...wanted];
+}
+
+const ACCOMPANIMENT_TOKENS = new Set([
+  "cold", "drink", "beverage", "coffee", "juice", "shake", "side", "fries", "dessert", "sweet", "raita",
+  "cooling", "cola", "soda", "water", "mint"
+]);
+
+function participantCravingFoodMatch(item, participant) {
+  if (!participantItemCompatible(item, participant)) return false;
+  if (!participantCravingMatches(item, participant.mood)) return false;
+  if (isAccompanimentOnly(item, { intentTags: [] })) {
+    const wanted = participantCravingTokens(participant.mood);
+    const mainWanted = wanted.filter((token) => !ACCOMPANIMENT_TOKENS.has(String(token).toLowerCase()));
+    if (mainWanted.length) return false;
+  }
+  return true;
+}
+
+function participantCravingMatches(item, mood) {
+  const normalizedMood = String(mood || "").trim();
+  if (!normalizedMood) return true;
+  const wanted = participantCravingTokens(normalizedMood);
   const itemText = [item.name, ...(item.tags || [])].join(" ").toLowerCase().replaceAll("-", " ");
-  return [...wanted].some((token) => {
+  return wanted.some((token) => {
     const normalized = String(token).replaceAll("-", " ");
     return itemText.includes(normalized) || itemText.includes(normalized.replace(/s$/i, ""));
   });
 }
 
-function participantItemCompatible(item, participant) {
+function participantCravingRelevance(item, mood) {
+  const normalizedMood = String(mood || "").trim();
+  if (!normalizedMood) return 0;
+  const wanted = participantCravingTokens(normalizedMood);
+  const itemText = [item.name, ...(item.tags || [])].join(" ").toLowerCase().replaceAll("-", " ");
+  return wanted.filter((token) => {
+    const normalized = String(token).replaceAll("-", " ");
+    return itemText.includes(normalized) || itemText.includes(normalized.replace(/s$/i, ""));
+  }).length;
+}
+
+export function participantItemCompatible(item, participant) {
   return filterCompatibleItems([item], {
     dietMode: participant.dietMode,
     dietaryRules: participant.dietaryRules || [],
@@ -535,7 +1157,7 @@ function participantItemCompatible(item, participant) {
   }).length > 0;
 }
 
-function participantProductCompatible(product, participant) {
+export function participantProductCompatible(product, participant) {
   const text = [product.name, ...(product.tags || [])].join(" ").toLowerCase();
   return !(participant.allergies || []).some((allergy) => text.includes(String(allergy).toLowerCase()));
 }

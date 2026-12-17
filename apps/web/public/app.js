@@ -460,9 +460,10 @@ function optionCard(option, index, selectedId) {
     option.rating ? `${option.rating} ★` : null,
     option.distanceKm ? `${option.distanceKm} km` : null,
     coverage
-      ? coverage.compromiseCount
-        ? `${coverage.compromiseCount} need review`
-        : `${coverage.satisfiedCount}/${coverage.totalParticipants} covered`
+      ? coverage.headline ||
+        (coverage.compromiseCount
+          ? `${coverage.compromiseCount} need review`
+          : `${coverage.satisfiedCount}/${coverage.totalParticipants} covered`)
       : option.matchType
       ? option.matchType === "exact"
         ? "Exact match"
@@ -483,14 +484,14 @@ function optionCard(option, index, selectedId) {
         ${option.instamartItems?.length ? `<span>Instamart · ${escapeHtml(option.instamartItems.map((item) => `${item.quantity}× ${item.name}`).join(", "))}</span>` : ""}
       </div>`
     : "";
-  const coveragePanel = coverage
+  const coveragePanel = coverage?.participants?.length
     ? `<div class="coverage-panel">
         <div class="coverage-title"><strong>Who gets what</strong><span>${coverage.satisfiedCount}/${coverage.totalParticipants} matched</span></div>
         ${coverage.participants
           .map(
             (person) => `<div class="coverage-person ${person.status}">
               <div><strong>${escapeHtml(person.participantId)}</strong><small>Asked for ${escapeHtml(person.request)}</small></div>
-              <div><span>${person.status === "satisfied" ? "Covered" : person.status === "unanswered" ? "Awaiting input" : "Compromise"}</span><small>${escapeHtml(person.matchedItem || "No safe match")}</small></div>
+              <div><span>${escapeHtml(person.statusLabel || coverageStatusLabel(person.status))}</span><small>${escapeHtml(person.matchedItem || "No safe match")}</small></div>
               <p>${escapeHtml(person.note)}</p>
             </div>`
           )
@@ -753,9 +754,12 @@ function renderGroup(session) {
   renderManagerInputs(session.submissions || []);
   renderGroupCart(session);
   const options = session.recommendation?.options || session.options || [];
+  if (options.length && !options.some((option) => option.optionId === selectedGroupOptionId)) {
+    selectedGroupOptionId = session.selectedOptionId || options[0].optionId;
+  }
   $("#groupResults").classList.toggle("hidden", !options.length);
-  $("#groupOptions").innerHTML = options.map((option, index) => optionCard(option, index, selectedGroupOptionId)).join("");
-  $("#groupOptions").querySelectorAll(".option-card").forEach((card) => {
+  $("#groupOptions").innerHTML = options.map((option, index) => planCard(option, index, selectedGroupOptionId)).join("");
+  $("#groupOptions").querySelectorAll(".plan-card").forEach((card) => {
     card.addEventListener("click", () => {
       selectedGroupOptionId = card.dataset.option;
       selectedGroupAddOnIds = new Set();
@@ -763,6 +767,7 @@ function renderGroup(session) {
     });
   });
   const selectedPlan = options.find((option) => option.optionId === selectedGroupOptionId) || options[0];
+  renderGroupCoverage(selectedPlan, session);
   renderGroupAddOns(selectedPlan, session);
   const nextStep = {
     collecting:
@@ -780,6 +785,188 @@ function renderGroup(session) {
   }[session.state] || `Session is ${session.state.replaceAll("_", " ")}.`;
   $("#groupNextStep").textContent = nextStep;
 }
+
+function coverageStatusLabel(status) {
+  if (status === "covered" || status === "satisfied") return "Covered";
+  if (status === "instamart_only") return "Instamart only";
+  if (status === "needs_swap") return "Needs a swap";
+  if (status === "no_safe_match") return "No safe match";
+  if (status === "no_reply" || status === "unanswered") return "No reply yet";
+  return "Compromise";
+}
+
+function planCard(option, index, selectedId) {
+  const coverage = option.coverage;
+  const selected = option.optionId === selectedId;
+  const sources = (option.foodSources || []).map((source) => source.restaurantName);
+  const fulfilment = sources.length > 1 ? `${sources.length} kitchens` : sources[0] || option.restaurantName || "Plan";
+  const tradeoffs = (option.tradeoffs || []).slice(0, 2).join(" · ");
+  return `<article class="plan-card ${selected ? "selected" : ""}" data-option="${escapeHtml(option.optionId)}">
+    <div class="plan-card-head">
+      <div>
+        <p class="kicker">${escapeHtml(option.planLabel || `Plan 0${index + 1}`)}${option.planLabelDetail ? ` · ${escapeHtml(option.planLabelDetail)}` : ""}</p>
+        <h4>₹${escapeHtml(option.estimatedTotal)} <small>total</small></h4>
+      </div>
+      <span class="select-pill">${selected ? "Selected" : "Choose"}</span>
+    </div>
+    <div class="meta">
+      ${coverage ? `<span>${escapeHtml(coverage.headline || coverageStatusLabel(coverage.coveredCount === coverage.totalParticipants ? "covered" : "needs_swap"))}</span>` : ""}
+      ${coverage && coverage.withinBudget === false ? `<span class="warn">Over budget</span>` : ""}
+      <span>${escapeHtml(fulfilment)}</span>
+      ${(option.instamartItems || []).length ? `<span>+ Instamart</span>` : ""}
+    </div>
+    ${tradeoffs ? `<p class="reason">${escapeHtml(tradeoffs)}</p>` : ""}
+  </article>`;
+}
+
+function renderGroupCoverage(option, session) {
+  const board = $("#groupCoverageBoard");
+  if (!option?.coverage) {
+    board.classList.add("hidden");
+    return;
+  }
+  board.classList.remove("hidden");
+  const coverage = option.coverage;
+  $("#coverageHeadline").textContent = coverage.headline || `${coverage.coveredCount}/${coverage.totalParticipants} covered`;
+  const subline = [
+    `${option.planLabel || "Plan"}: ₹${option.estimatedTotal} total · budget ₹${session.totalBudget}`,
+    coverage.withinBudget === false ? "over budget" : "within budget"
+  ];
+  const sources = (option.foodSources || []).map((source) => source.restaurantName);
+  if (sources.length > 1) subline.push(`Food split across ${sources.length} kitchens (${sources.join(", ")})`);
+  else if (sources.length === 1) subline.push(`Food from ${sources[0]}`);
+  if ((option.instamartItems || []).length) subline.push("Instamart: separate fulfilment");
+  $("#coverageSubline").textContent = subline.join(" · ");
+  const people = coverage.participants || [];
+  $("#coveragePeople").innerHTML = people
+    .map(
+      (person) => `<article class="coverage-row status-${escapeHtml(person.status)}">
+        <div class="coverage-row-main">
+          <strong>${escapeHtml(person.participantId)}</strong>
+          <small>Asked for “${escapeHtml(person.request)}”</small>
+        </div>
+        <div class="coverage-row-match">
+          <span class="status-pill">${escapeHtml(person.statusLabel || coverageStatusLabel(person.status))}</span>
+          <strong>${escapeHtml(person.matchedItem || "No safe match")}</strong>
+          <small>${escapeHtml(person.source === "instamart" ? "Instamart · separate fulfilment" : person.source === "unavailable" ? "No safe item" : person.restaurantName || "")}</small>
+        </div>
+        <p>${escapeHtml(person.note || "")}</p>
+      </article>`
+    )
+    .join("");
+  renderGroupSwaps(option, session);
+  renderRuleReceipt(people);
+  const summaries = session.planSummaries?.[option.optionId];
+  $("#copyTeamSummary").disabled = !summaries?.teamSafe;
+  $("#copyManagerSummary").disabled = !summaries?.manager;
+}
+
+function renderGroupSwaps(option, session) {
+  const suggestions = option.swapSuggestions || [];
+  const canApply = ["awaiting_manager", "awaiting_creator_confirmation"].includes(session.state);
+  $("#coverageSwaps").classList.toggle("hidden", !suggestions.length);
+  $("#coverageSwapList").innerHTML = suggestions
+    .map((suggestion) => {
+      const typeLabel =
+        suggestion.type === "safe_alternative"
+          ? "Safe alternative"
+          : suggestion.type === "raise_budget"
+            ? "Budget swap"
+            : suggestion.type === "add_kitchen"
+              ? "Add a kitchen"
+              : "Dish swap";
+      const delta =
+        Number(suggestion.priceDelta || 0) === 0
+          ? "no cost change"
+          : `${suggestion.priceDelta > 0 ? "+" : "-"}₹${Math.abs(suggestion.priceDelta)}`;
+      const budgetNote = suggestion.type === "raise_budget" ? ` · +₹${suggestion.budgetIncreasePerPerson}/person budget` : "";
+      return `<button type="button" class="swap-card ${suggestion.coversParticipant ? "covers" : "partial"}" data-suggestion="${escapeHtml(suggestion.suggestionId)}" ${canApply ? "" : "disabled"}>
+        <span class="swap-tag">${typeLabel}</span>
+        <strong>${escapeHtml(suggestion.message)}</strong>
+        <small>After: ${escapeHtml(suggestion.headlineAfter)} · ${delta}${budgetNote}</small>
+      </button>`;
+    })
+    .join("");
+  $("#coverageSwapList").querySelectorAll("button[data-suggestion]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const suggestion = suggestions.find((item) => item.suggestionId === button.dataset.suggestion);
+      if (suggestion) applyGroupSwap(suggestion, option);
+    });
+  });
+}
+
+async function applyGroupSwap(suggestion, option) {
+  if (!currentGroupSession) return;
+  try {
+    const next = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/apply-swap`, {
+      optionId: option.optionId,
+      suggestionId: suggestion.suggestionId
+    });
+    currentGroupSession = next;
+    selectedGroupOptionId = next.selectedOptionId;
+    selectedGroupAddOnIds = new Set();
+    renderGroup(next);
+  } catch (error) {
+    $("#groupNextStep").textContent = `Could not apply that swap: ${error.message}`;
+  }
+}
+
+function renderRuleReceipt(people) {
+  const withRules = people.filter((person) => person.rules?.length);
+  $("#ruleReceiptDetails").classList.toggle("hidden", !withRules.length);
+  $("#ruleReceipt").innerHTML = withRules
+    .map(
+      (person) => `<div class="receipt-person">
+        <strong>${escapeHtml(person.participantId)}</strong>
+        ${person.rules
+          .map(
+            (rule) => `<span class="rule-check ${rule.pass === true ? "pass" : rule.pass === false ? "fail" : "unknown"}">${escapeHtml(rule.label)} ${rule.pass === true ? "✓" : rule.pass === false ? "✗" : "—"}<small>${escapeHtml(rule.detail)}</small></span>`
+          )
+          .join("")}
+      </div>`
+    )
+    .join("");
+}
+
+async function copyGroupSummary(kind, buttonSelector, defaultLabel) {
+  const summaries = currentGroupSession?.planSummaries?.[selectedGroupOptionId];
+  const text = summaries?.[kind];
+  if (!text) return;
+  const fallbackCopy = () => {
+    const field = document.createElement("textarea");
+    field.value = text;
+    field.setAttribute("readonly", "");
+    field.style.position = "fixed";
+    field.style.opacity = "0";
+    document.body.appendChild(field);
+    field.select();
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch {
+      copied = false;
+    }
+    field.remove();
+    return copied;
+  };
+  try {
+    await navigator.clipboard.writeText(text);
+    flashCopyLabel($(buttonSelector), "Copied", defaultLabel);
+  } catch {
+    if (fallbackCopy()) {
+      flashCopyLabel($(buttonSelector), "Copied", defaultLabel);
+    } else {
+      $("#groupNextStep").textContent = "Copy failed in this browser. Open the plan summary and copy it manually.";
+    }
+  }
+}
+
+$("#copyTeamSummary").addEventListener("click", () =>
+  copyGroupSummary("teamSafe", "#copyTeamSummary", "Copy team-safe summary")
+);
+$("#copyManagerSummary").addEventListener("click", () =>
+  copyGroupSummary("manager", "#copyManagerSummary", "Copy manager summary")
+);
 
 // The confirmed cart can span multiple restaurants (`foodCarts`) when no
 // single restaurant covers every teammate's request - `cart.foodCart` is
