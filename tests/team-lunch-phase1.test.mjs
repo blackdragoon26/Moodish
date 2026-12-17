@@ -1,8 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createTools } from "../services/agent/src/tools.mjs";
-import { participantItemCompatible } from "../services/agent/src/recommender.mjs";
+import { createTools, createToolRuntime } from "../services/agent/src/tools.mjs";
+import {
+  applySwapToOption,
+  participantItemCompatible,
+  participantProductCompatible
+} from "../services/agent/src/recommender.mjs";
 import { validatePlanAssignmentsForSubmissions } from "../services/agent/src/group-service.mjs";
+import { getGroupSession } from "../services/agent/src/memory.mjs";
 
 async function demoTeamSession(tools, overrides = {}) {
   const session = await tools.create_group_meal_session({
@@ -117,7 +122,7 @@ test("swap suggestions are safe, concrete, and computed from menu data", async (
   const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "phase1-manager" });
   const oneKitchen = ranked.recommendation.options.find((option) => option.strategy === "one_kitchen");
   assert.ok(oneKitchen.swapSuggestions.length >= 1);
-  const peopleById = new Map(people.map((person) => [person.participantId, person]));
+  const peopleById = new Map((ranked.submissions || []).map((person) => [person.participantId, person]));
 
   for (const suggestion of oneKitchen.swapSuggestions) {
     const participant = peopleById.get(suggestion.participantId);
@@ -190,7 +195,7 @@ test("raise-budget swap covers an over-budget craving and freezes a new plan ver
   assert.equal(applied.recommendation.supersededPlans[0].coverage.headline, "1 of 2 covered · 1 needs a swap");
 
   await tools.select_group_option({ sessionId: session.sessionId, actorId: "prawn-manager", optionId: updated.optionId });
-  const cart = await tools.confirm_group_cart({ sessionId: session.sessionId, actorId: "prawn-manager", confirmed: true });
+  const cart = await tools.confirm_group_cart({ sessionId: session.sessionId, actorId: "prawn-manager", optionId: updated.optionId, confirmed: true });
   assert.equal(cart.state, "cart_built");
   assert.equal(cart.cart.checkoutBlocked, true);
   assert.ok(
@@ -460,4 +465,508 @@ test("safe-alternative swap applies honestly without claiming coverage", async (
     assert.equal(remaining.priceDelta, remaining.to.price - safe.to.price);
     assert.equal(remaining.coveredAfter, 1);
   }
+});
+
+test("default servings stay within the per-person and total budget", async () => {
+  const tools = createTools();
+  const session = await tools.create_group_meal_session({
+    creatorId: "default-manager",
+    headcount: 2,
+    budgetPerPerson: 300
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "salad-person",
+    dietMode: "veg",
+    mood: "thai salad"
+  });
+  const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "default-manager" });
+  const oneKitchen = ranked.recommendation.options.find((option) => option.strategy === "one_kitchen");
+  assert.ok(oneKitchen, "expected a one-kitchen plan");
+
+  for (const option of ranked.recommendation.options) {
+    assert.ok(option.estimatedTotal <= ranked.totalBudget, `${option.optionId} exceeds total budget`);
+    for (const assignment of option.planAssignments) {
+      if (assignment.item) assert.ok(assignment.item.price <= 300);
+    }
+    const noReply = option.planAssignments.find((assignment) => assignment.status === "no_reply");
+    assert.ok(noReply, "expected a no-reply row");
+    if (noReply.item) assert.ok(noReply.item.price <= 300);
+  }
+  const defaultServing = oneKitchen.planAssignments.find((assignment) => assignment.status === "no_reply");
+  assert.ok(defaultServing.item, "expected an affordable default serving in the one-kitchen plan");
+  assert.notEqual(defaultServing.item.name, "Basil Chicken Rice Box");
+  assert.ok(oneKitchen.estimatedTotal <= ranked.totalBudget);
+});
+
+test("rules show not checked when no dish is assigned", async () => {
+  const tools = createTools();
+  const session = await tools.create_group_meal_session({
+    creatorId: "unchecked-manager",
+    headcount: 2,
+    budgetPerPerson: 350
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "steak-person",
+    dietMode: "non_veg",
+    dietaryRules: "high-protein",
+    allergies: "peanut",
+    mood: "steak"
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "chinese-person",
+    dietMode: "veg",
+    mood: "chinese"
+  });
+  const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "unchecked-manager" });
+  const top = ranked.recommendation.options[0];
+  const person = top.coverage.participants.find((item) => item.participantId === "steak-person");
+
+  assert.equal(person.status, "no_safe_match");
+  assert.equal(person.matchedItem, null);
+  assert.equal(person.rules.length, 3);
+  for (const rule of person.rules) {
+    assert.equal(rule.pass, null);
+    assert.match(rule.detail, /Not checked: no item assigned/);
+  }
+  const covered = top.coverage.participants.find((item) => item.participantId === "chinese-person");
+  assert.equal(covered.status, "covered");
+  assert.ok(covered.rules.every((rule) => rule.pass === true));
+});
+
+test("an accompaniment match never counts as a covered meal", async () => {
+  const tools = createTools();
+  const session = await tools.create_group_meal_session({
+    creatorId: "mint-manager",
+    headcount: 2,
+    budgetPerPerson: 350
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "mint-person",
+    dietMode: "both",
+    mood: "mint"
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "chicken-person",
+    dietMode: "non_veg",
+    mood: "spicy chicken"
+  });
+  const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "mint-manager" });
+
+  for (const option of ranked.recommendation.options) {
+    const person = option.coverage.participants.find((item) => item.participantId === "mint-person");
+    if (person.status === "covered") {
+      assert.notEqual(person.matchedItem, "Mint Chutney Cup");
+    }
+    assert.notEqual(person.matchedItem, "Mint Chutney Cup", "chutney must not be assigned as a meal");
+  }
+  const top = ranked.recommendation.options[0];
+  const mintPerson = top.coverage.participants.find((item) => item.participantId === "mint-person");
+  assert.equal(mintPerson.status, "instamart_only");
+  assert.equal(mintPerson.matchedItem, "Mint Lemon Sparkler");
+  assert.equal(top.coverage.headline.includes("2 of 2 covered"), false);
+});
+
+test("swap suggestions filter over-limit items and apply re-checks both budgets", async () => {
+  const tools = createTools();
+  const session = await tools.create_group_meal_session({
+    creatorId: "budget-manager",
+    headcount: 2,
+    budgetPerPerson: 300
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "sushi-person",
+    dietMode: "non_veg",
+    mood: "sushi"
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "chicken-person",
+    dietMode: "non_veg",
+    mood: "spicy chicken"
+  });
+  const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "budget-manager" });
+  const top = ranked.recommendation.options[0];
+  assert.ok(top.swapSuggestions.length >= 1);
+  for (const suggestion of top.swapSuggestions) {
+    assert.ok(suggestion.to.price <= 300, "suggestion must fit the per-person budget");
+    assert.ok(suggestion.newEstimatedTotal <= ranked.totalBudget, "suggestion must fit the total budget");
+  }
+
+  const stored = await getGroupSession(session.sessionId);
+  const overLimit = {
+    suggestionId: "swap:injected-over-budget",
+    participantId: "sushi-person",
+    mood: "sushi",
+    type: "safe_alternative",
+    coversParticipant: false,
+    from: null,
+    to: {
+      itemId: "i0b",
+      name: "Tandoori Chicken Tikka",
+      price: 329,
+      restaurantId: "r0",
+      restaurantName: "Delhi Chaap Junction",
+      item: {
+        itemId: "i0b",
+        name: "Tandoori Chicken Tikka",
+        price: 329,
+        tags: ["non-veg", "chicken", "tandoori", "high-protein"]
+      }
+    },
+    priceDelta: 329,
+    newEstimatedTotal: 618,
+    newBudgetPerPerson: 300,
+    budgetIncreasePerPerson: 0,
+    coveredAfter: 1,
+    headlineAfter: "1 of 2 covered · 1 needs a swap",
+    withinBudgetAfter: false,
+    message: "Injected over-budget alternative"
+  };
+  stored.recommendation.options[0].swapSuggestions.push(overLimit);
+  await assert.rejects(
+    () =>
+      tools.apply_group_swap({
+        sessionId: session.sessionId,
+        actorId: "budget-manager",
+        optionId: top.optionId,
+        suggestionId: overLimit.suggestionId
+      }),
+    /per-person budget/
+  );
+
+  assert.throws(
+    () =>
+      validatePlanAssignmentsForSubmissions(
+        {
+          estimatedTotal: 400,
+          planAssignments: [
+            { participantId: "veg-person", item: { name: "Paneer Momos", price: 199, tags: ["veg"] } }
+          ]
+        },
+        { "veg-person": { dietMode: "veg", dietaryRules: [], allergies: [] } },
+        { budgetPerPerson: 300, totalBudget: 300 }
+      ),
+    /group budget ceiling/
+  );
+  assert.throws(
+    () =>
+      validatePlanAssignmentsForSubmissions(
+        {
+          estimatedTotal: 329,
+          planAssignments: [
+            { participantId: "veg-person", item: { name: "Paneer Momos", price: 329, tags: ["veg"] } }
+          ]
+        },
+        { "veg-person": { dietMode: "veg", dietaryRules: [], allergies: [] } },
+        { budgetPerPerson: 300, totalBudget: 600 }
+      ),
+    /per-person budget/
+  );
+});
+
+test("applying a stale budget raise never lowers the session ceiling", async () => {
+  const tools = createTools();
+  const session = await tools.create_group_meal_session({
+    creatorId: "ceiling-manager",
+    headcount: 2,
+    budgetPerPerson: 1200
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "paneer-person",
+    dietMode: "veg",
+    mood: "paneer"
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "prawn-person",
+    dietMode: "non_veg",
+    mood: "prawn"
+  });
+  const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "ceiling-manager" });
+  assert.equal(ranked.recommendation.request.budgetPerPerson, 1200);
+  const top = ranked.recommendation.options[0];
+  const prawn = top.planAssignments.find((assignment) => assignment.participantId === "prawn-person");
+  assert.ok(prawn && prawn.item);
+  const staleRaise = {
+    suggestionId: "swap:stale-raise",
+    participantId: "prawn-person",
+    mood: "prawn",
+    type: "raise_budget",
+    coversParticipant: true,
+    from: { name: prawn.item.name, price: prawn.item.price },
+    to: {
+      itemId: "i-lobster",
+      name: "Lobster Feast",
+      price: 1100,
+      restaurantId: "r15",
+      restaurantName: "Coast & Curry",
+      item: { itemId: "i-lobster", name: "Lobster Feast", price: 1100, tags: ["non-veg", "seafood"] }
+    },
+    priceDelta: 1100 - prawn.item.price,
+    newBudgetPerPerson: 1100,
+    budgetIncreasePerPerson: 800,
+    message: "Old raise suggestion"
+  };
+  const rebuilt = applySwapToOption({
+    option: top,
+    suggestion: staleRaise,
+    participants: ranked.submissions,
+    headcount: 2,
+    budgetPerPerson: 1200,
+    totalBudget: 2400
+  });
+
+  assert.equal(rebuilt.budgetPerPerson, 1200);
+  assert.equal(rebuilt.totalBudget, 2400);
+  assert.equal(rebuilt.appliedSwaps[0].type, "swap_item");
+  assert.equal(rebuilt.appliedSwaps[0].budgetIncreasePerPerson, 0);
+  assert.ok(rebuilt.estimatedTotal <= 2400);
+});
+
+test("confirm requires the reviewed plan version after a co-manager swap", async () => {
+  const tools = createTools();
+  const { session } = await demoTeamSession(tools);
+  const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "phase1-manager" });
+  const oneKitchen = ranked.recommendation.options.find((option) => option.strategy === "one_kitchen");
+  const selected = await tools.select_group_option({
+    sessionId: session.sessionId,
+    actorId: "phase1-manager",
+    optionId: oneKitchen.optionId
+  });
+  const suggestion = oneKitchen.swapSuggestions.find((item) => item.coversParticipant);
+  const swapped = await tools.apply_group_swap({
+    sessionId: session.sessionId,
+    actorId: "phase1-manager",
+    optionId: oneKitchen.optionId,
+    suggestionId: suggestion.suggestionId
+  });
+  assert.notEqual(swapped.selectedOptionId, selected.selectedOptionId);
+
+  await assert.rejects(
+    () =>
+      tools.confirm_group_cart({
+        sessionId: session.sessionId,
+        actorId: "phase1-manager",
+        optionId: selected.selectedOptionId,
+        confirmed: true
+      }),
+    /Selected plan changed/
+  );
+  await assert.rejects(
+    () =>
+      tools.confirm_group_cart({
+        sessionId: session.sessionId,
+        actorId: "phase1-manager",
+        confirmed: true
+      }),
+    /optionId is required/
+  );
+  const confirmed = await tools.confirm_group_cart({
+    sessionId: session.sessionId,
+    actorId: "phase1-manager",
+    optionId: swapped.selectedOptionId,
+    confirmed: true
+  });
+  assert.equal(confirmed.state, "cart_built");
+  assert.equal(confirmed.cart.splitOrder, true);
+});
+
+test("swaps are blocked while cart confirmation runs and state restores on failure", async () => {
+  const runtime = createToolRuntime();
+  const originalBuild = runtime.swiggy.buildFoodCart.bind(runtime.swiggy);
+  let release;
+  let markStarted;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  runtime.swiggy.buildFoodCart = async (args) => {
+    markStarted();
+    await gate;
+    return originalBuild(args);
+  };
+  const tools = createTools(runtime);
+  const { session } = await demoTeamSession(tools);
+  const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "phase1-manager" });
+  const option = ranked.recommendation.options[0];
+  await tools.select_group_option({ sessionId: session.sessionId, actorId: "phase1-manager", optionId: option.optionId });
+  const confirmPromise = tools.confirm_group_cart({
+    sessionId: session.sessionId,
+    actorId: "phase1-manager",
+    optionId: option.optionId,
+    confirmed: true
+  });
+  await started;
+  const mid = await tools.get_group_meal_session({ sessionId: session.sessionId, actorId: "phase1-manager" });
+  assert.equal(mid.state, "confirming_cart");
+  await assert.rejects(
+    () =>
+      tools.apply_group_swap({
+        sessionId: session.sessionId,
+        actorId: "phase1-manager",
+        optionId: option.optionId,
+        suggestionId: "swap:any"
+      }),
+    /Cannot apply a swap while session is confirming_cart/
+  );
+  release();
+  const built = await confirmPromise;
+  assert.equal(built.state, "cart_built");
+  assert.ok(built.revision > mid.revision);
+
+  const failingRuntime = createToolRuntime();
+  failingRuntime.swiggy.buildFoodCart = async () => {
+    throw new Error("gateway down");
+  };
+  const failingTools = createTools(failingRuntime);
+  const failingSession = await demoTeamSession(failingTools, { creatorId: "phase1-manager" });
+  const failingRanked = await failingTools.rank_group_meal({
+    sessionId: failingSession.session.sessionId,
+    actorId: "phase1-manager"
+  });
+  const failingOption = failingRanked.recommendation.options[0];
+  await failingTools.select_group_option({
+    sessionId: failingSession.session.sessionId,
+    actorId: "phase1-manager",
+    optionId: failingOption.optionId
+  });
+  let failure;
+  try {
+    await failingTools.confirm_group_cart({
+      sessionId: failingSession.session.sessionId,
+      actorId: "phase1-manager",
+      optionId: failingOption.optionId,
+      confirmed: true
+    });
+  } catch (error) {
+    failure = error;
+  }
+  assert.ok(failure);
+  assert.equal(failure.retryable, true);
+  assert.equal(failure.partialCart, false);
+  const restored = await failingTools.get_group_meal_session({
+    sessionId: failingSession.session.sessionId,
+    actorId: "phase1-manager"
+  });
+  assert.equal(restored.state, "awaiting_creator_confirmation");
+  assert.equal(restored.cart, null);
+});
+
+test("a failed audit does not hide a saved swap and retry returns the saved version", async () => {
+  const runtime = createToolRuntime();
+  runtime.logAudit = async () => {
+    throw new Error("audit store offline");
+  };
+  const tools = createTools(runtime);
+  const { session } = await demoTeamSession(tools);
+  const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "phase1-manager" });
+  const oneKitchen = ranked.recommendation.options.find((option) => option.strategy === "one_kitchen");
+  const suggestion = oneKitchen.swapSuggestions.find((item) => item.coversParticipant);
+  const applied = await tools.apply_group_swap({
+    sessionId: session.sessionId,
+    actorId: "phase1-manager",
+    optionId: oneKitchen.optionId,
+    suggestionId: suggestion.suggestionId
+  });
+  const updated = applied.recommendation.options.find((option) => option.optionId === applied.selectedOptionId);
+  assert.equal(updated.parentOptionId, oneKitchen.optionId);
+  assert.equal(updated.version, 2);
+
+  const retry = await tools.apply_group_swap({
+    sessionId: session.sessionId,
+    actorId: "phase1-manager",
+    optionId: oneKitchen.optionId,
+    suggestionId: suggestion.suggestionId
+  });
+  assert.equal(retry.selectedOptionId, applied.selectedOptionId);
+  assert.equal(retry.revision, applied.revision);
+  assert.equal(retry.recommendation.supersededPlans.length, applied.recommendation.supersededPlans.length);
+});
+
+test("product dietary evidence is checked before matching and confirm", async () => {
+  const vegan = { dietMode: "veg", dietaryRules: ["vegan"], allergies: [] };
+  assert.equal(
+    participantProductCompatible({ name: "Fruit Yogurt Cup", tags: ["fruit", "dairy", "veg"] }, vegan),
+    false
+  );
+  assert.equal(
+    participantProductCompatible({ name: "Seasonal Fruit Box", tags: ["fruit", "veg", "vegan"] }, vegan),
+    true
+  );
+  assert.throws(
+    () =>
+      validatePlanAssignmentsForSubmissions(
+        {
+          estimatedTotal: 149,
+          planAssignments: [
+            {
+              participantId: "vegan-person",
+              product: { name: "Fruit Yogurt Cup", price: 129, tags: ["fruit", "dairy", "veg"] }
+            }
+          ]
+        },
+        { "vegan-person": { dietMode: "veg", dietaryRules: ["vegan"], allergies: [] } },
+        { budgetPerPerson: 400, totalBudget: 800 }
+      ),
+    /hard dietary or allergy rule/
+  );
+
+  const tools = createTools();
+  const session = await tools.create_group_meal_session({
+    creatorId: "vegan-manager",
+    headcount: 2,
+    budgetPerPerson: 400
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "vegan-fruit",
+    dietMode: "veg",
+    dietaryRules: "vegan",
+    mood: "fruits"
+  });
+  await tools.submit_group_preferences({
+    sessionId: session.sessionId,
+    invitePasscode: session.invitePasscode,
+    participantId: "chicken-person",
+    dietMode: "non_veg",
+    mood: "spicy chicken"
+  });
+  const ranked = await tools.rank_group_meal({ sessionId: session.sessionId, actorId: "vegan-manager" });
+  const top = ranked.recommendation.options[0];
+  const fruit = top.coverage.participants.find((item) => item.participantId === "vegan-fruit");
+  assert.equal(fruit.status, "instamart_only");
+  assert.equal(fruit.matchedItem, "Seasonal Fruit Box");
+  const veganRule = fruit.rules.find((rule) => rule.rule === "vegan");
+  assert.ok(veganRule);
+  assert.equal(veganRule.pass, true);
+  assert.match(veganRule.detail, /carries the vegan tag/);
+
+  await tools.select_group_option({ sessionId: session.sessionId, actorId: "vegan-manager", optionId: top.optionId });
+  const confirmed = await tools.confirm_group_cart({
+    sessionId: session.sessionId,
+    actorId: "vegan-manager",
+    optionId: top.optionId,
+    confirmed: true
+  });
+  assert.equal(confirmed.state, "cart_built");
+  assert.ok(confirmed.cart.instamartCartPreview.items.some((item) => item.name === "Seasonal Fruit Box"));
 });

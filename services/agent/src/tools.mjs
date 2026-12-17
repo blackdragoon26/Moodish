@@ -151,7 +151,7 @@ export function createTools(runtime = createToolRuntime()) {
       return selectGroupOption(args);
     },
     async apply_group_swap(args = {}) {
-      return applyGroupSwap(args);
+      return applyGroupSwap(args, runtime);
     },
     async confirm_group_cart(args = {}) {
       return confirmGroupCart(args, runtime);

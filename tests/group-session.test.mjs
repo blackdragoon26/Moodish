@@ -57,6 +57,7 @@ test("automatic group ranking still requires creator cart confirmation", async (
   const confirmed = await tools.confirm_group_cart({
     sessionId: created.sessionId,
     actorId: "creator-auto",
+    optionId: ranked.selectedOptionId,
     confirmed: true
   });
   assert.equal(confirmed.state, "cart_built");
@@ -169,6 +170,7 @@ test("group coverage uses Instamart for fruit and carries it into final cart pre
   const confirmed = await tools.confirm_group_cart({
     sessionId: created.sessionId,
     actorId: "coverage-manager",
+    optionId: top.optionId,
     addOnProductIds: [top.groupAddOns[0].productId],
     confirmed: true
   });

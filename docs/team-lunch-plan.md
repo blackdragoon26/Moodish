@@ -151,9 +151,10 @@ Do not build the coverage board in iOS and Flutter in Phase 1. They keep the cur
 2. Start lunch with a budget and **Team votes** or **Manager decides**.
 3. Three teammates answer privately. One has a peanut allergy, one is Jain, one wants something spicy.
 4. Close responses. The coverage board opens: `4 of 5 covered · 1 needs a swap`.
-5. Apply one swap. The board updates to `5 of 5 covered`, with the small cost change shown.
-6. Copy the plan summary into Slack. The channel sees the plan and totals, never allergies.
-7. Confirm the cart preview. Nothing is ordered. Checkout stays blocked.
+5. Select the plan and click **Approve this plan**. This moves the session to creator confirmation, which allows a swap. In **Team votes** mode, the team can vote first, then the manager approves a plan.
+6. Apply one swap. The board updates to `5 of 5 covered`, with the small cost change shown.
+7. Copy the plan summary into Slack. The channel sees the plan and totals, never allergies.
+8. Confirm the cart preview. Nothing is ordered. Checkout stays blocked.
 
 ## Risks and answers
 

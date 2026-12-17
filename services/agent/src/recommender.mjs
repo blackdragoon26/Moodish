@@ -176,7 +176,7 @@ function optionHasAccompaniment(option) {
 
 export async function planOfficeLunch({ request, teamProfile, swiggy, ai }) {
   const headcount = clampNumber(request.headcount, 2, 15, teamProfile.headcount || 6);
-  const budgetPerPerson = clampNumber(request.budgetPerPerson, 120, 1000, teamProfile.budgetPerPerson || 250);
+  const budgetPerPerson = clampNumber(request.budgetPerPerson, 120, 2000, teamProfile.budgetPerPerson || 250);
   const totalBudget = headcount * budgetPerPerson;
   const dietaryRules = request.dietaryRules !== undefined ? normalizeRules(request.dietaryRules) : normalizeRules(teamProfile.dietaryRules);
   const dietMode = normalizeDietMode(request.dietMode || (dietaryRules.includes("veg") ? "veg" : "both"));
@@ -435,18 +435,27 @@ async function buildParticipantCoveragePlan({
   }
 
   const unanswered = Math.max(0, headcount - participants.length);
-  const defaultItem =
-    (option.items || []).find((item) => !isAccompanimentOnly(item, { intentTags: [] })) || option.items?.[0];
-  for (let index = 0; index < unanswered && defaultItem; index += 1) {
+  const defaultItem = pickAffordableDefaultItem(option.items || [], budgetPerPerson);
+  let assignedTotal = assignments.reduce(
+    (sum, assignment) => sum + Number(assignment.item?.price || 0) + Number(assignment.product?.price || 0),
+    0
+  );
+  for (let index = 0; index < unanswered; index += 1) {
+    const canReserveDefault =
+      defaultItem && assignedTotal + Number(defaultItem.price || 0) <= totalBudget;
+    const defaultPrice = canReserveDefault ? Number(defaultItem.price || 0) : 0;
+    assignedTotal += defaultPrice;
     assignments.push({
       participantId: `Awaiting response ${index + 1}`,
       request: "No response received",
       status: "no_reply",
-      source: "food",
-      restaurantId: option.restaurantId,
-      restaurantName: option.restaurantName,
-      item: defaultItem,
-      note: "A default serving is reserved; the manager should review this before approval"
+      source: canReserveDefault ? "food" : "unavailable",
+      restaurantId: canReserveDefault ? option.restaurantId : undefined,
+      restaurantName: canReserveDefault ? option.restaurantName : undefined,
+      item: canReserveDefault ? defaultItem : undefined,
+      note: canReserveDefault
+        ? "A default serving is reserved; the manager should review this before approval"
+        : "No affordable default serving is available; the manager should choose before approval"
     });
   }
 
@@ -516,17 +525,27 @@ function buildSingleKitchenPlan({
     });
   }
   const unanswered = Math.max(0, headcount - participants.length);
-  const defaultItem = menuItems[0];
-  for (let index = 0; index < unanswered && defaultItem; index += 1) {
+  const defaultItem = pickAffordableDefaultItem(menuItems, budgetPerPerson);
+  let assignedTotal = assignments.reduce(
+    (sum, assignment) => sum + Number(assignment.item?.price || 0) + Number(assignment.product?.price || 0),
+    0
+  );
+  for (let index = 0; index < unanswered; index += 1) {
+    const canReserveDefault =
+      defaultItem && assignedTotal + Number(defaultItem.price || 0) <= totalBudget;
+    const defaultPrice = canReserveDefault ? Number(defaultItem.price || 0) : 0;
+    assignedTotal += defaultPrice;
     assignments.push({
       participantId: `Awaiting response ${index + 1}`,
       request: "No response received",
       status: "no_reply",
-      source: "food",
-      restaurantId: primaryRestaurant.id,
-      restaurantName: primaryRestaurant.name,
-      item: defaultItem,
-      note: "A default serving is reserved; the manager should review this before approval"
+      source: canReserveDefault ? "food" : "unavailable",
+      restaurantId: canReserveDefault ? primaryRestaurant.id : undefined,
+      restaurantName: canReserveDefault ? primaryRestaurant.name : undefined,
+      item: canReserveDefault ? defaultItem : undefined,
+      note: canReserveDefault
+        ? "A default serving is reserved; the manager should review this before approval"
+        : "No affordable default serving is available; the manager should choose before approval"
     });
   }
   const optionId = baseOption.optionId ? `${baseOption.optionId}_single` : `${primaryRestaurant.id}_single`;
@@ -721,27 +740,40 @@ function buildParticipantRuleChecks(participant, assignment) {
   const tags = item?.tags || [];
   const text = [item?.name || product?.name || "", ...(item?.tags || []), ...(product?.tags || [])].join(" ").toLowerCase();
   const isInstamart = !item && Boolean(product);
+  const noItem = !item && !product;
+  const noItemDetail = "Not checked: no item assigned";
   const labelForRule = (rule) => RULE_LABELS[rule] || rule;
   const pushDietCheck = (rule, pass, detail) => {
     checks.push({ rule, label: labelForRule(rule), pass, detail });
   };
   if (participant.dietMode === "veg") {
-    if (isInstamart) pushDietCheck("veg", null, "Instamart item: diet tag is not available");
-    else {
+    if (noItem) pushDietCheck("veg", null, noItemDetail);
+    else if (isInstamart) {
+      const pass = productSatisfiesRule(product, "veg");
+      pushDietCheck("veg", pass, pass ? `${product.name} carries the veg tag` : `${product.name} is not marked veg`);
+    } else {
       const pass = !tags.includes("non-veg") && !tags.includes("egg");
       pushDietCheck("veg", pass, pass ? "Veg item" : "Item is non-veg or contains egg");
     }
   }
   if (participant.dietMode === "non_veg") {
-    if (isInstamart) pushDietCheck("non-veg", null, "Instamart item: diet tag is not available");
-    else {
+    if (noItem) pushDietCheck("non-veg", null, noItemDetail);
+    else if (isInstamart) {
+      const pass = productSatisfiesRule(product, "non-veg");
+      pushDietCheck("non-veg", pass, pass ? `${product.name} carries the non-veg tag` : `${product.name} is not marked non-veg`);
+    } else {
       const pass = tags.includes("non-veg");
       pushDietCheck("non-veg", pass, pass ? "Non-veg item" : "Item is not a meat dish");
     }
   }
   for (const rule of participant.dietaryRules || []) {
+    if (noItem) {
+      pushDietCheck(rule, null, noItemDetail);
+      continue;
+    }
     if (isInstamart) {
-      pushDietCheck(rule, null, "Instamart item: diet tag is not available");
+      const pass = productSatisfiesRule(product, rule);
+      pushDietCheck(rule, pass, pass ? `${product.name} carries the ${rule} tag` : `${product.name} does not carry the ${rule} tag`);
       continue;
     }
     let pass = true;
@@ -752,6 +784,15 @@ function buildParticipantRuleChecks(participant, assignment) {
     pushDietCheck(rule, pass, pass ? `${item?.name || "Item"} carries the ${rule} tag` : `${item?.name || "Item"} does not carry the ${rule} tag`);
   }
   for (const allergy of participant.allergies || []) {
+    if (noItem) {
+      checks.push({
+        rule: `allergy:${allergy}`,
+        label: `Allergy: ${allergy}`,
+        pass: null,
+        detail: noItemDetail
+      });
+      continue;
+    }
     const pass = !text.includes(String(allergy).toLowerCase());
     checks.push({
       rule: `allergy:${allergy}`,
@@ -802,19 +843,22 @@ function generateSwapSuggestions({
         const cravingMatch = participantCravingFoodMatch(item, participant);
         const relevance = participantCravingRelevance(item, participant.mood);
         const accompaniment = isAccompanimentOnly(item, { intentTags: [] });
-        if (accompaniment && !cravingMatch) continue;
+        const rawMatch = participantCravingMatches(item, participant.mood);
+        if (accompaniment && !rawMatch) continue;
         if (assignment.status === "instamart_only" && !cravingMatch) continue;
         if (!cravingMatch && relevance < currentRelevance) continue;
         if (assignment.item && assignment.item.itemId === item.itemId && assignment.restaurantId === restaurant.id) continue;
         const sameKitchen = restaurant.id === assignment.restaurantId || includedRestaurants.has(restaurant.id);
+        const itemPrice = Number(item.price || 0);
         let type;
-        if (cravingMatch && Number(item.price || 0) <= budgetPerPerson) type = sameKitchen ? "swap_item" : "add_kitchen";
-        else if (cravingMatch && Number(item.price || 0) > budgetPerPerson) type = "raise_budget";
+        if (cravingMatch && itemPrice <= budgetPerPerson) type = sameKitchen ? "swap_item" : "add_kitchen";
+        else if (cravingMatch && itemPrice > budgetPerPerson) type = "raise_budget";
         else type = "safe_alternative";
         const coversParticipant = cravingMatch;
         const nextStatus = coversParticipant ? "covered" : "needs_swap";
-        const priceDelta = Number(item.price || 0) - currentPrice;
+        const priceDelta = itemPrice - currentPrice;
         const newEstimatedTotal = option.estimatedTotal + priceDelta;
+        if (type !== "raise_budget" && (itemPrice > budgetPerPerson || newEstimatedTotal > totalBudget)) continue;
         const newBudgetPerPerson = type === "raise_budget" ? Number(item.price || 0) : budgetPerPerson;
         const newTotalBudget = type === "raise_budget" ? Number(item.price || 0) * headcount : totalBudget;
         const countsAfter = countsAfterAssignmentChange(option.coverage, assignment.status, nextStatus);
@@ -924,8 +968,17 @@ export function applySwapToOption({ option, suggestion, participants = [], headc
     throw error;
   }
   const target = suggestion.to;
-  const newBudgetPerPerson = suggestion.type === "raise_budget" ? Number(suggestion.newBudgetPerPerson) : budgetPerPerson;
-  const newTotalBudget = suggestion.type === "raise_budget" ? Number(suggestion.newBudgetPerPerson) * headcount : totalBudget;
+  const targetPrice = Number(target.price || 0);
+  const raisesBudget = suggestion.type === "raise_budget" && targetPrice > Number(budgetPerPerson || 0);
+  const newBudgetPerPerson = raisesBudget ? targetPrice : Number(budgetPerPerson || 0);
+  const newTotalBudget = raisesBudget
+    ? Math.max(Number(totalBudget || 0), newBudgetPerPerson * headcount)
+    : Number(totalBudget || 0);
+  const effectiveType = raisesBudget
+    ? "raise_budget"
+    : suggestion.type === "raise_budget"
+      ? "swap_item"
+      : suggestion.type;
   const previous = assignments[index];
   assignments[index] = {
     participantId: previous.participantId,
@@ -966,11 +1019,11 @@ export function applySwapToOption({ option, suggestion, participants = [], headc
     {
       suggestionId: suggestion.suggestionId,
       participantId: suggestion.participantId,
-      type: suggestion.type,
+      type: effectiveType,
       from: suggestion.from,
       to: suggestion.to,
       priceDelta: suggestion.priceDelta,
-      budgetIncreasePerPerson: suggestion.budgetIncreasePerPerson || 0
+      budgetIncreasePerPerson: raisesBudget ? newBudgetPerPerson - Number(budgetPerPerson || 0) : 0
     }
   ];
   const baseLabel = String(option.planLabel || "Plan").replace(/ \+ swap$/, "");
@@ -984,6 +1037,7 @@ export function applySwapToOption({ option, suggestion, participants = [], headc
     rebuilt.planLabel = `${baseLabel} + swap`;
     rebuilt.planLabelDetail = `Updated with a swap · ${rebuilt.coverage.headline}`;
   }
+  assertPlanBudget(rebuilt.planAssignments, rebuilt.estimatedTotal, newBudgetPerPerson, newTotalBudget, "Swap");
   rebuilt.budgetPerPerson = newBudgetPerPerson;
   rebuilt.totalBudget = newTotalBudget;
   rebuilt.groupAddOns = (option.groupAddOns || []).filter(
@@ -1039,9 +1093,11 @@ function refreshSwapSuggestions({ previous, applied, rebuilt, headcount, newBudg
       }
     }
     next.newEstimatedTotal = rebuilt.estimatedTotal + Number(next.priceDelta || 0);
-    next.withinBudgetAfter =
-      next.newEstimatedTotal <=
-      (next.type === "raise_budget" ? Number(next.newBudgetPerPerson) * headcount : newTotalBudget);
+    const nextTotalCeiling =
+      next.type === "raise_budget" ? Number(next.newBudgetPerPerson) * headcount : newTotalBudget;
+    if (next.type !== "raise_budget" && Number(next.to.price || 0) > newBudgetPerPerson) continue;
+    if (next.newEstimatedTotal > nextTotalCeiling) continue;
+    next.withinBudgetAfter = true;
     next.message = swapSuggestionMessage(next, next.mood);
     suggestions.push(next);
   }
@@ -1119,11 +1175,7 @@ const ACCOMPANIMENT_TOKENS = new Set([
 function participantCravingFoodMatch(item, participant) {
   if (!participantItemCompatible(item, participant)) return false;
   if (!participantCravingMatches(item, participant.mood)) return false;
-  if (isAccompanimentOnly(item, { intentTags: [] })) {
-    const wanted = participantCravingTokens(participant.mood);
-    const mainWanted = wanted.filter((token) => !ACCOMPANIMENT_TOKENS.has(String(token).toLowerCase()));
-    if (mainWanted.length) return false;
-  }
+  if (isAccompanimentOnly(item, { intentTags: [] })) return false;
   return true;
 }
 
@@ -1157,9 +1209,56 @@ export function participantItemCompatible(item, participant) {
   }).length > 0;
 }
 
+function productSatisfiesRule(product, rule) {
+  const tags = (product?.tags || []).map((tag) => String(tag).toLowerCase());
+  if (rule === "vegan") return tags.includes("vegan");
+  if (rule === "veg") {
+    return (tags.includes("veg") || tags.includes("vegan")) && !tags.includes("non-veg") && !tags.includes("egg");
+  }
+  if (rule === "non-veg") return tags.includes("non-veg") || tags.includes("egg");
+  if (rule === "no-onion-garlic") return tags.includes("no-onion-garlic") || tags.includes("jain");
+  return tags.includes(String(rule).toLowerCase());
+}
+
 export function participantProductCompatible(product, participant) {
   const text = [product.name, ...(product.tags || [])].join(" ").toLowerCase();
-  return !(participant.allergies || []).some((allergy) => text.includes(String(allergy).toLowerCase()));
+  if ((participant.allergies || []).some((allergy) => text.includes(String(allergy).toLowerCase()))) return false;
+  if (participant.dietMode === "veg" && !productSatisfiesRule(product, "veg")) return false;
+  if (participant.dietMode === "non_veg" && !productSatisfiesRule(product, "non-veg")) return false;
+  for (const rule of participant.dietaryRules || []) {
+    if (!productSatisfiesRule(product, rule)) return false;
+  }
+  return true;
+}
+
+function pickAffordableDefaultItem(items, budgetPerPerson) {
+  return [...(items || [])]
+    .filter(
+      (item) =>
+        !isAccompanimentOnly(item, { intentTags: [] }) &&
+        Number(item.price || 0) <= budgetPerPerson
+    )
+    .sort((a, b) => Number(a.price || 0) - Number(b.price || 0))[0] || null;
+}
+
+function assertPlanBudget(assignments, estimatedTotal, budgetPerPerson, totalBudget, label = "Plan") {
+  for (const assignment of assignments || []) {
+    const price = assignment.item
+      ? Number(assignment.item.price || 0)
+      : assignment.product
+        ? Number(assignment.product.price || 0)
+        : 0;
+    if (price > budgetPerPerson) {
+      const error = new Error(`${label} exceeds the per-person budget for ${assignment.participantId}`);
+      error.status = 409;
+      throw error;
+    }
+  }
+  if (Number(estimatedTotal || 0) > Number(totalBudget || 0)) {
+    const error = new Error(`${label} exceeds the group budget ceiling`);
+    error.status = 409;
+    throw error;
+  }
 }
 
 function findCompatibleFallback(items, participant, budgetPerPerson) {

@@ -332,18 +332,18 @@ const fixtureRestaurants = [
 ];
 
 const fixtureProducts = [
-  { productId: "p1", name: "Tender Coconut Water", price: 79, tags: ["beverage", "cooling", "healthy"] },
-  { productId: "p2", name: "Seasonal Fruit Box", price: 149, tags: ["fruit", "office-friendly"] },
-  { productId: "p3", name: "Roasted Makhana", price: 119, tags: ["snack", "high-protein"] },
+  { productId: "p1", name: "Tender Coconut Water", price: 79, tags: ["beverage", "cooling", "healthy", "veg", "vegan"] },
+  { productId: "p2", name: "Seasonal Fruit Box", price: 149, tags: ["fruit", "office-friendly", "veg", "vegan"] },
+  { productId: "p3", name: "Roasted Makhana", price: 119, tags: ["snack", "high-protein", "veg", "vegan"] },
   { productId: "p4", name: "Paper Plates Pack", price: 99, tags: ["office-supply", "office-friendly"] },
-  { productId: "p5", name: "Chilled Cola Can Pack", price: 120, tags: ["cold-drink", "cola", "chinese", "pizza", "burger", "momos", "office-friendly"] },
-  { productId: "p6", name: "Zero Sugar Cola", price: 45, tags: ["cold-drink", "cola", "chinese", "pizza", "burger"] },
-  { productId: "p7", name: "Mint Lemon Sparkler", price: 69, tags: ["beverage", "mint", "chaap", "tandoori", "cooling"] },
-  { productId: "p8", name: "Classic Curd Cup", price: 55, tags: ["raita", "biryani", "rice", "cooling"] },
-  { productId: "p9", name: "Mango Ice Cream Tub", price: 189, tags: ["dessert", "spicy", "chinese", "biryani", "office-friendly"] },
-  { productId: "p10", name: "Sparkling Water", price: 60, tags: ["beverage", "italian", "pasta", "healthy"] },
-  { productId: "p11", name: "Chocolate Brownie Bites", price: 159, tags: ["dessert", "pizza", "burger", "office-friendly"] },
-  { productId: "p12", name: "Fresh Lime Soda", price: 65, tags: ["beverage", "seafood", "coastal", "mexican", "cooling"] }
+  { productId: "p5", name: "Chilled Cola Can Pack", price: 120, tags: ["cold-drink", "cola", "chinese", "pizza", "burger", "momos", "office-friendly", "veg", "vegan"] },
+  { productId: "p6", name: "Zero Sugar Cola", price: 45, tags: ["cold-drink", "cola", "chinese", "pizza", "burger", "veg", "vegan"] },
+  { productId: "p7", name: "Mint Lemon Sparkler", price: 69, tags: ["beverage", "mint", "chaap", "tandoori", "cooling", "veg", "vegan"] },
+  { productId: "p8", name: "Classic Curd Cup", price: 55, tags: ["raita", "biryani", "rice", "cooling", "veg"] },
+  { productId: "p9", name: "Mango Ice Cream Tub", price: 189, tags: ["dessert", "spicy", "chinese", "biryani", "office-friendly", "veg"] },
+  { productId: "p10", name: "Sparkling Water", price: 60, tags: ["beverage", "italian", "pasta", "healthy", "veg", "vegan"] },
+  { productId: "p11", name: "Chocolate Brownie Bites", price: 159, tags: ["dessert", "pizza", "burger", "office-friendly", "veg"] },
+  { productId: "p12", name: "Fresh Lime Soda", price: 65, tags: ["beverage", "seafood", "coastal", "mexican", "cooling", "veg", "vegan"] }
 ];
 
 export function createSwiggyGateway() {

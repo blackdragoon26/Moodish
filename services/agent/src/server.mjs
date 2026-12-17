@@ -258,7 +258,7 @@ export async function handleAgentRequest(req, res) {
       return send(res, 200, await clearTeamHistory(body.teamId));
     }
     if (req.method === "POST" && url.pathname === "/mcp") {
-      return send(res, 200, await handleJsonRpc(await readJson(req)));
+      return send(res, 200, await handleJsonRpc(req, await readJson(req)));
     }
     return send(res, 404, { error: "Not found" });
   } catch (error) {
@@ -278,14 +278,46 @@ function optionalGroupIdentity(req, sessionId) {
   return verifyGroupAccessToken(authorization.slice(7), sessionId);
 }
 
-async function handleJsonRpc(message) {
+const MANAGER_RPC_TOOLS = new Set([
+  "rank_group_meal",
+  "select_group_option",
+  "apply_group_swap",
+  "confirm_group_cart",
+  "cancel_group_meal_session"
+]);
+
+async function handleJsonRpc(req, message) {
   if (message.method !== "tools/call") {
     return { jsonrpc: "2.0", id: message.id ?? null, error: { code: -32601, message: "Only tools/call is supported" } };
   }
   const name = message.params?.name;
-  const args = message.params?.arguments || {};
+  const originalArgs = message.params?.arguments || {};
   if (!tools[name]) {
     return { jsonrpc: "2.0", id: message.id ?? null, error: { code: -32601, message: `Unknown tool ${name}` } };
+  }
+  let args = originalArgs;
+  const needsIdentity =
+    MANAGER_RPC_TOOLS.has(name) ||
+    (name === "get_group_meal_session" && originalArgs.actorId !== undefined);
+  if (needsIdentity) {
+    const sessionId = String(originalArgs.sessionId || "");
+    const authorization = req?.headers?.authorization || "";
+    let identity = null;
+    if (sessionId && authorization.startsWith("Bearer ")) {
+      try {
+        identity = verifyGroupAccessToken(authorization.slice(7), sessionId);
+      } catch {
+        identity = null;
+      }
+    }
+    if (!identity) {
+      return {
+        jsonrpc: "2.0",
+        id: message.id ?? null,
+        result: { success: false, error: { message: "A verified group access token is required for this tool" } }
+      };
+    }
+    args = { ...originalArgs, sessionId, actorId: identity.actorId };
   }
   try {
     const data = await tools[name](args);

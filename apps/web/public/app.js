@@ -20,6 +20,29 @@ let participantInvitePasscode = "";
 let participantAccessGranted = false;
 let selectedDiscoveryMode = "balanced";
 let discoveryPreferenceCommitted = false;
+let groupMutationSeq = 0;
+
+function beginGroupMutation() {
+  groupMutationSeq += 1;
+  return groupMutationSeq;
+}
+
+function isFreshGroupSnapshot(next) {
+  if (!next) return false;
+  if (!currentGroupSession || currentGroupSession.sessionId !== next.sessionId) return true;
+  const terminalStates = ["cart_built", "cancelled", "expired"];
+  if (terminalStates.includes(currentGroupSession.state) && !terminalStates.includes(next.state)) return false;
+  const currentRevision = Number(currentGroupSession.revision || 0);
+  const nextRevision = Number(next.revision || 0);
+  return nextRevision >= currentRevision;
+}
+
+function commitGroupMutation(next, token, { force = false } = {}) {
+  if (token !== groupMutationSeq) return false;
+  if (!force && !isFreshGroupSnapshot(next)) return false;
+  currentGroupSession = next;
+  return true;
+}
 
 function applyTheme(theme) {
   const resolved = theme === "dark" ? "dark" : "light";
@@ -583,8 +606,9 @@ $("#confirmCart").addEventListener("click", async () => {
 $("#office").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
+    const token = beginGroupMutation();
     const session = await api("/api/group-sessions", { method: "POST", body: JSON.stringify(formJson(event.currentTarget)) });
-    currentGroupSession = session;
+    if (!commitGroupMutation(session, token, { force: true })) return;
     currentGroupAccessToken = session.accessToken;
     currentGroupInvitePasscode = session.invitePasscode;
     selectedGroupOptionId = null;
@@ -605,7 +629,9 @@ $("#office").addEventListener("submit", async (event) => {
 $("#groupPreference").addEventListener("submit", async (event) => {
   event.preventDefault();
   const payload = formJson(event.currentTarget);
-  currentGroupSession = await groupApi(`/api/group-sessions/${payload.sessionId}/preferences`, payload);
+  const token = beginGroupMutation();
+  const next = await groupApi(`/api/group-sessions/${payload.sessionId}/preferences`, payload);
+  if (!commitGroupMutation(next, token)) return;
   renderGroup(currentGroupSession);
   event.currentTarget.reset();
   $("#groupPreference [name=sessionId]").value = currentGroupSession.sessionId;
@@ -613,15 +639,19 @@ $("#groupPreference").addEventListener("submit", async (event) => {
 
 $("#fillDemoTeam").addEventListener("click", async () => {
   if (!currentGroupSession) return;
+  const token = beginGroupMutation();
+  const sessionId = currentGroupSession.sessionId;
   const teammates = [
     { participantId: "anaya", dietMode: "veg", mood: "cheesy and comforting", dietaryRules: "" },
     { participantId: "kabir", dietMode: "non_veg", mood: "spicy chicken", dietaryRules: "high-protein" },
     { participantId: "meera", dietMode: "both", mood: "Chinese with a cold drink", allergies: "peanut" }
   ];
+  let latest = currentGroupSession;
   for (const teammate of teammates) {
-    currentGroupSession = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/preferences`, teammate);
+    latest = await groupApi(`/api/group-sessions/${sessionId}/preferences`, teammate);
+    if (token !== groupMutationSeq) return;
   }
-  renderGroup(currentGroupSession);
+  if (commitGroupMutation(latest, token)) renderGroup(currentGroupSession);
 });
 
 $("#copyInvite").addEventListener("click", async () => {
@@ -645,43 +675,52 @@ function flashCopyLabel(button, copiedLabel, defaultLabel) {
 }
 
 $("#rankGroup").addEventListener("click", async () => {
-  currentGroupSession = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/rank`, {});
-  selectedGroupOptionId = currentGroupSession.recommendation?.options?.[0]?.optionId || null;
-  renderGroup(currentGroupSession);
+  const token = beginGroupMutation();
+  const next = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/rank`, {});
+  if (!commitGroupMutation(next, token)) return;
+  selectedGroupOptionId = next.recommendation?.options?.[0]?.optionId || null;
+  renderGroup(next);
   $("#groupResults").scrollIntoView({ behavior: "smooth", block: "start" });
 });
 
 $("#selectGroup").addEventListener("click", async () => {
-  currentGroupSession = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/select`, { optionId: selectedGroupOptionId });
-  renderGroup(currentGroupSession);
+  const token = beginGroupMutation();
+  const next = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/select`, { optionId: selectedGroupOptionId });
+  if (!commitGroupMutation(next, token)) return;
+  renderGroup(next);
   $("#confirmGroupCart").scrollIntoView({ behavior: "smooth", block: "center" });
 });
 
 $("#voteGroup").addEventListener("click", async () => {
-  currentGroupSession = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/vote`, {
+  const token = beginGroupMutation();
+  const next = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/vote`, {
     participantId: authUser.id,
     optionId: selectedGroupOptionId
   });
-  renderGroup(currentGroupSession);
+  if (!commitGroupMutation(next, token)) return;
+  renderGroup(next);
 });
 
 $("#confirmGroupCart").addEventListener("click", async () => {
   if (!window.confirm("Prepare every selected Food and Instamart cart preview? No order will be placed.")) return;
-  currentGroupSession = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/confirm-cart`, {
+  const token = beginGroupMutation();
+  const next = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/confirm-cart`, {
     confirmed: true,
+    optionId: selectedGroupOptionId,
     addOnProductIds: [...selectedGroupAddOnIds]
   });
-  if (currentGroupSession.mealMemoryEntry) {
+  if (!commitGroupMutation(next, token)) return;
+  if (next.mealMemoryEntry) {
     mealMemory = [
-      currentGroupSession.mealMemoryEntry,
+      next.mealMemoryEntry,
       ...mealMemory.filter(
-        (item) => item.recommendationId !== currentGroupSession.mealMemoryEntry.recommendationId
+        (item) => item.recommendationId !== next.mealMemoryEntry.recommendationId
       )
     ].slice(0, 6);
     renderMealMemory();
     renderRailNudge();
   }
-  renderGroup(currentGroupSession);
+  renderGroup(next);
 });
 
 async function groupApi(path, payload) {
@@ -705,10 +744,15 @@ async function refreshManagerGroupSession() {
     return;
   }
   groupPollBusy = true;
+  const token = groupMutationSeq;
   try {
-    currentGroupSession = await api(`/api/group-sessions/${currentGroupSession.sessionId}`, {
+    const next = await api(`/api/group-sessions/${currentGroupSession.sessionId}`, {
       headers: { authorization: `Bearer ${currentGroupAccessToken}` }
     });
+    if (token !== groupMutationSeq) return;
+    if (!isFreshGroupSnapshot(next)) return;
+    if (Number(next.revision || 0) === Number(currentGroupSession.revision || 0)) return;
+    currentGroupSession = next;
     renderGroup(currentGroupSession);
   } catch (error) {
     console.warn("Group dashboard refresh failed", error);
@@ -744,7 +788,9 @@ function renderGroup(session) {
   $("#confirmGroupCart").textContent =
     session.state === "awaiting_creator_confirmation"
       ? "Review fulfilments & confirm final carts"
-      : "Approve a plan before final confirmation";
+      : session.state === "confirming_cart"
+        ? "Confirming cart previews…"
+        : "Approve a plan before final confirmation";
   $("#groupPreference").classList.toggle("hidden", session.state !== "collecting" || count >= session.headcount);
   const reviewingPlans = session.state !== "collecting";
   $("#office").classList.toggle("hidden", reviewingPlans);
@@ -777,6 +823,7 @@ function renderGroup(session) {
     awaiting_manager: "Review who gets what below, select a plan, then click “Approve this plan”.",
     voting: "Finalists are ready for the team vote. The manager can still approve a selected plan.",
     awaiting_creator_confirmation: "Plan approved. The session creator can now review every Food and Instamart fulfilment and confirm the cart previews.",
+    confirming_cart: "Confirming cart previews. Swaps are locked until this finishes.",
     cart_built: `Cart previews prepared and saved to your meal memory.${
       session.cart?.instamartCartPreview?.items?.length
         ? ` Instamart includes ${session.cart.instamartCartPreview.items.map((item) => `${item.quantity || 1}× ${item.name}`).join(", ")}.`
@@ -859,6 +906,13 @@ function renderGroupCoverage(option, session) {
   const summaries = session.planSummaries?.[option.optionId];
   $("#copyTeamSummary").disabled = !summaries?.teamSafe;
   $("#copyManagerSummary").disabled = !summaries?.manager;
+  const fallback = $("#summaryFallback");
+  if (fallback) {
+    fallback.value = "";
+    fallback.classList.add("hidden");
+  }
+  const fallbackLabel = $("#summaryFallbackLabel");
+  if (fallbackLabel) fallbackLabel.classList.add("hidden");
 }
 
 function renderGroupSwaps(option, session) {
@@ -897,12 +951,13 @@ function renderGroupSwaps(option, session) {
 
 async function applyGroupSwap(suggestion, option) {
   if (!currentGroupSession) return;
+  const token = beginGroupMutation();
   try {
     const next = await groupApi(`/api/group-sessions/${currentGroupSession.sessionId}/apply-swap`, {
       optionId: option.optionId,
       suggestionId: suggestion.suggestionId
     });
-    currentGroupSession = next;
+    if (!commitGroupMutation(next, token)) return;
     selectedGroupOptionId = next.selectedOptionId;
     selectedGroupAddOnIds = new Set();
     renderGroup(next);
@@ -956,7 +1011,19 @@ async function copyGroupSummary(kind, buttonSelector, defaultLabel) {
     if (fallbackCopy()) {
       flashCopyLabel($(buttonSelector), "Copied", defaultLabel);
     } else {
-      $("#groupNextStep").textContent = "Copy failed in this browser. Open the plan summary and copy it manually.";
+      const field = $("#summaryFallback");
+      const label = $("#summaryFallbackLabel");
+      if (field) {
+        field.value = text;
+        field.classList.remove("hidden");
+        if (label) {
+          label.textContent = kind === "manager" ? "Manual copy · Manager summary (private)" : "Manual copy · Team-safe summary";
+          label.classList.remove("hidden");
+        }
+        field.focus();
+        field.select();
+      }
+      $("#groupNextStep").textContent = "Copy failed in this browser. Select the summary text below and copy it manually.";
     }
   }
 }

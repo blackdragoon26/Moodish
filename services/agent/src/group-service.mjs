@@ -16,6 +16,7 @@ const STATES = new Set([
   "voting",
   "awaiting_manager",
   "awaiting_creator_confirmation",
+  "confirming_cart",
   "cart_built",
   "expired",
   "cancelled"
@@ -52,10 +53,11 @@ export async function createGroupSession(args = {}) {
     selectedOptionId: null,
     cart: null,
     createdAt: now,
-    updatedAt: now
+    updatedAt: now,
+    revision: 0
   };
   session.totalBudget = session.headcount * session.budgetPerPerson;
-  await saveGroupSession(session);
+  await commitGroupSession(session);
   await logAudit("group_session_created", {
     sessionId: session.sessionId,
     platform: session.platform,
@@ -82,8 +84,7 @@ export async function submitGroupPreference(args = {}) {
       : "balanced",
     submittedAt: nowIso()
   };
-  session.updatedAt = nowIso();
-  await saveGroupSession(session);
+  await commitGroupSession(session);
   await logAudit("group_preference_submitted", { sessionId: session.sessionId, participantIdHash: safeActor(participantId) });
   return publicSessionView(session);
 }
@@ -95,11 +96,10 @@ export async function lockAndRankGroupSession(args = {}, runtime) {
   expireIfNeeded(session);
   assertState(session, "collecting");
   session.state = "locked";
-  session.updatedAt = nowIso();
-  await saveGroupSession(session);
+  await commitGroupSession(session);
 
   session.state = "ranking";
-  await saveGroupSession(session);
+  await commitGroupSession(session);
   const aggregate = aggregatePreferences(session);
   const recommendation = await planOfficeLunch({
     request: {
@@ -133,8 +133,7 @@ export async function lockAndRankGroupSession(args = {}, runtime) {
   } else {
     session.state = "awaiting_manager";
   }
-  session.updatedAt = nowIso();
-  await saveGroupSession(session);
+  await commitGroupSession(session);
   await logAudit("group_session_ranked", { sessionId: session.sessionId, approvalMode: session.approvalMode });
   return privateSessionView(session);
 }
@@ -146,8 +145,7 @@ export async function voteGroupOption(args = {}) {
   const participantId = required(args.participantId, "participantId");
   const optionId = validOption(session, args.optionId);
   session.votes[participantId] = { optionId, votedAt: nowIso() };
-  session.updatedAt = nowIso();
-  await saveGroupSession(session);
+  await commitGroupSession(session);
   return publicSessionView(session);
 }
 
@@ -161,8 +159,7 @@ export async function selectGroupOption(args = {}) {
     args.optionId || (session.state === "voting" ? winningVoteOption(session) : session.recommendation?.options[0]?.optionId);
   validOption(session, session.selectedOptionId);
   session.state = "awaiting_creator_confirmation";
-  session.updatedAt = nowIso();
-  await saveGroupSession(session);
+  await commitGroupSession(session);
   await logAudit("group_option_selected", { sessionId: session.sessionId, optionId: session.selectedOptionId });
   return privateSessionView(session);
 }
@@ -176,54 +173,79 @@ export async function confirmGroupCart(args = {}, runtime) {
   }
   assertState(session, "awaiting_creator_confirmation");
   if (args.confirmed !== true) throw stateError("Explicit creator confirmation is required");
-  const optionForCheck =
-    session.recommendation.options.find((option) => option.optionId === session.selectedOptionId) ||
-    session.recommendation.options[0];
-  validatePlanAssignmentsForSubmissions(optionForCheck, session.submissions);
-  session.cart = await buildConfirmedCart({
-    recommendation: session.recommendation,
-    optionId: session.selectedOptionId,
-    addOnProductIds: args.addOnProductIds || [],
-    swiggy: runtime.swiggy,
-    confirmed: true
+  if (!args.optionId) {
+    const error = new Error("optionId is required to confirm the reviewed plan");
+    error.status = 400;
+    throw error;
+  }
+  if (String(args.optionId) !== String(session.selectedOptionId)) {
+    const error = new Error("Selected plan changed. Review the new plan before confirming.");
+    error.status = 409;
+    throw error;
+  }
+  const selectedOption = session.recommendation.options.find((option) => option.optionId === args.optionId);
+  if (!selectedOption) {
+    const error = new Error("Unknown group recommendation option");
+    error.status = 404;
+    throw error;
+  }
+  validatePlanAssignmentsForSubmissions(selectedOption, session.submissions, {
+    budgetPerPerson: session.budgetPerPerson,
+    totalBudget: session.totalBudget
   });
-  const selectedOption =
-    session.recommendation.options.find((option) => option.optionId === session.selectedOptionId) ||
-    session.recommendation.options[0];
-  const selectedAddOnIds = new Set(normalizeList(args.addOnProductIds));
-  const selectedGroupAddOns = (selectedOption?.groupAddOns || []).filter((item) =>
-    selectedAddOnIds.has(item.productId)
-  );
-  session.mealMemoryEntry = await recordMealHistory({
-    userIdHash: session.creatorId,
-    recommendationId: session.recommendation.recommendationId,
-    restaurantName:
-      selectedOption?.foodSources?.map((source) => source.restaurantName).join(" + ") ||
-      selectedOption?.restaurantName,
-    cuisine: selectedOption?.cuisine,
-    items: selectedOption?.items?.map((item) => ({
-      name: item.name,
-      quantity: item.quantity,
-      restaurantName: item.restaurantName
-    })) || [],
-    addOns: [
-      ...(selectedOption?.instamartItems || []),
-      ...selectedGroupAddOns
-    ].map((item) => ({ name: item.name, price: item.price, quantity: item.quantity || 1 })),
-    foodTotal: session.cart.foodCart.total,
-    instamartTotal: session.cart.instamartCartPreview.total,
-    dataSource: session.recommendation.transparency?.dataSource || "fixture",
-    groupSessionId: session.sessionId,
-    headcount: session.headcount
-  });
-  session.state = "cart_built";
-  session.updatedAt = nowIso();
-  await saveGroupSession(session);
-  await logAudit("group_cart_built", { sessionId: session.sessionId });
+  session.state = "confirming_cart";
+  await commitGroupSession(session);
+  let cart = null;
+  try {
+    cart = await buildConfirmedCart({
+      recommendation: session.recommendation,
+      optionId: selectedOption.optionId,
+      addOnProductIds: args.addOnProductIds || [],
+      swiggy: runtime.swiggy,
+      confirmed: true
+    });
+    const selectedAddOnIds = new Set(normalizeList(args.addOnProductIds));
+    const selectedGroupAddOns = (selectedOption.groupAddOns || []).filter((item) =>
+      selectedAddOnIds.has(item.productId)
+    );
+    const mealMemoryEntry = await recordMealHistory({
+      userIdHash: session.creatorId,
+      recommendationId: session.recommendation.recommendationId,
+      restaurantName:
+        selectedOption.foodSources?.map((source) => source.restaurantName).join(" + ") ||
+        selectedOption.restaurantName,
+      cuisine: selectedOption.cuisine,
+      items: selectedOption.items?.map((item) => ({
+        name: item.name,
+        quantity: item.quantity,
+        restaurantName: item.restaurantName
+      })) || [],
+      addOns: [
+        ...(selectedOption.instamartItems || []),
+        ...selectedGroupAddOns
+      ].map((item) => ({ name: item.name, price: item.price, quantity: item.quantity || 1 })),
+      foodTotal: cart.foodCart.total,
+      instamartTotal: cart.instamartCartPreview.total,
+      dataSource: session.recommendation.transparency?.dataSource || "fixture",
+      groupSessionId: session.sessionId,
+      headcount: session.headcount
+    });
+    session.cart = cart;
+    session.mealMemoryEntry = mealMemoryEntry;
+    session.state = "cart_built";
+    await commitGroupSession(session);
+  } catch (error) {
+    session.state = "awaiting_creator_confirmation";
+    await commitGroupSession(session);
+    error.retryable = true;
+    error.partialCart = Boolean(cart);
+    throw error;
+  }
+  await safeLogAudit(runtime, "group_cart_built", { sessionId: session.sessionId });
   return privateSessionView(session);
 }
 
-export async function applyGroupSwap(args = {}) {
+export async function applyGroupSwap(args = {}, runtime = {}) {
   const session = await requireSession(args.sessionId);
   requireManager(session, args.actorId);
   if (!["awaiting_manager", "awaiting_creator_confirmation"].includes(session.state)) {
@@ -233,6 +255,12 @@ export async function applyGroupSwap(args = {}) {
   const optionId = args.optionId || session.selectedOptionId || options[0]?.optionId;
   const option = options.find((candidate) => candidate.optionId === optionId);
   if (!option) {
+    const alreadyApplied = args.suggestionId
+      ? options.find((candidate) =>
+          (candidate.appliedSwaps || []).some((swap) => swap.suggestionId === args.suggestionId)
+        )
+      : null;
+    if (alreadyApplied) return privateSessionView(session);
     const error = new Error("Unknown group recommendation option");
     error.status = 404;
     throw error;
@@ -259,8 +287,16 @@ export async function applyGroupSwap(args = {}) {
     error.status = 409;
     throw error;
   }
+  const targetPrice = Number(suggestion.to?.item?.price ?? suggestion.to?.price ?? 0);
   const allowedPerPerson =
-    suggestion.type === "raise_budget" ? Number(suggestion.newBudgetPerPerson) : session.budgetPerPerson;
+    suggestion.type === "raise_budget"
+      ? Math.max(Number(session.budgetPerPerson), targetPrice)
+      : Number(session.budgetPerPerson);
+  if (suggestion.type !== "raise_budget" && targetPrice > Number(session.budgetPerPerson)) {
+    const error = new Error("This swap exceeds the per-person budget");
+    error.status = 409;
+    throw error;
+  }
   if (allowedPerPerson > 2000) {
     const error = new Error("This swap raises the budget above the allowed ceiling");
     error.status = 409;
@@ -284,12 +320,14 @@ export async function applyGroupSwap(args = {}) {
     rebuilt.planLabel = rebuilt.strategy === "one_kitchen" ? "One kitchen + swap" : "Updated plan";
     rebuilt.planLabelDetail = `Was cheapest · now ₹${rebuilt.estimatedTotal} total`;
   }
-  if (rebuilt.budgetPerPerson && rebuilt.budgetPerPerson !== currentBudgetPerPerson) {
-    session.budgetPerPerson = rebuilt.budgetPerPerson;
-    session.totalBudget = rebuilt.totalBudget;
+  const nextBudgetPerPerson = Math.max(Number(currentBudgetPerPerson), Number(rebuilt.budgetPerPerson || 0));
+  const nextTotalBudget = Math.max(Number(currentTotalBudget), Number(rebuilt.totalBudget || 0));
+  if (nextBudgetPerPerson !== Number(currentBudgetPerPerson) || nextTotalBudget !== Number(currentTotalBudget)) {
+    session.budgetPerPerson = nextBudgetPerPerson;
+    session.totalBudget = nextTotalBudget;
     if (session.recommendation.request) {
-      session.recommendation.request.budgetPerPerson = rebuilt.budgetPerPerson;
-      session.recommendation.request.totalBudget = rebuilt.totalBudget;
+      session.recommendation.request.budgetPerPerson = nextBudgetPerPerson;
+      session.recommendation.request.totalBudget = nextTotalBudget;
     }
   }
   session.recommendation.options = options.map((candidate) =>
@@ -300,9 +338,8 @@ export async function applyGroupSwap(args = {}) {
     option
   ].slice(-10);
   session.selectedOptionId = rebuilt.optionId;
-  session.updatedAt = nowIso();
-  await saveGroupSession(session);
-  await logAudit("group_swap_applied", {
+  await commitGroupSession(session);
+  await safeLogAudit(runtime, "group_swap_applied", {
     sessionId: session.sessionId,
     optionId: rebuilt.optionId,
     participantIdHash: safeActor(suggestion.participantId)
@@ -310,20 +347,38 @@ export async function applyGroupSwap(args = {}) {
   return privateSessionView(session);
 }
 
-export function validatePlanAssignmentsForSubmissions(option, submissions = {}) {
+export function validatePlanAssignmentsForSubmissions(option, submissions = {}, budget = {}) {
+  const hasPerPersonLimit = budget.budgetPerPerson !== undefined && Number.isFinite(Number(budget.budgetPerPerson));
+  const hasTotalLimit = budget.totalBudget !== undefined && Number.isFinite(Number(budget.totalBudget));
   for (const assignment of option?.planAssignments || []) {
     const submission = submissions[assignment.participantId];
-    if (!submission) continue;
-    if (assignment.item && !participantItemCompatible(assignment.item, submission)) {
+    if (assignment.item && submission && !participantItemCompatible(assignment.item, submission)) {
       const error = new Error(`Selected plan breaks a hard dietary rule for ${assignment.participantId}`);
       error.status = 409;
       throw error;
     }
-    if (assignment.product && !participantProductCompatible(assignment.product, submission)) {
-      const error = new Error(`Selected plan breaks an allergy rule for ${assignment.participantId}`);
+    if (assignment.product && submission && !participantProductCompatible(assignment.product, submission)) {
+      const error = new Error(`Selected plan breaks a hard dietary or allergy rule for ${assignment.participantId}`);
       error.status = 409;
       throw error;
     }
+    if (hasPerPersonLimit) {
+      const price = assignment.item
+        ? Number(assignment.item.price || 0)
+        : assignment.product
+          ? Number(assignment.product.price || 0)
+          : 0;
+      if (price > Number(budget.budgetPerPerson)) {
+        const error = new Error(`Selected plan exceeds the per-person budget for ${assignment.participantId}`);
+        error.status = 409;
+        throw error;
+      }
+    }
+  }
+  if (hasTotalLimit && Number(option?.estimatedTotal || 0) > Number(budget.totalBudget)) {
+    const error = new Error("Selected plan exceeds the group budget ceiling");
+    error.status = 409;
+    throw error;
   }
   return true;
 }
@@ -345,10 +400,11 @@ export async function verifyGroupInviteAccess(args = {}) {
 export async function cancelGroupSession(args = {}) {
   const session = await requireSession(args.sessionId);
   requireManager(session, args.actorId);
-  if (["cart_built", "cancelled", "expired"].includes(session.state)) throw stateError(`Cannot cancel ${session.state} session`);
+  if (["cart_built", "cancelled", "expired", "confirming_cart"].includes(session.state)) {
+    throw stateError(`Cannot cancel ${session.state} session`);
+  }
   session.state = "cancelled";
-  session.updatedAt = nowIso();
-  await saveGroupSession(session);
+  await commitGroupSession(session);
   return privateSessionView(session);
 }
 
@@ -415,7 +471,8 @@ export function publicSessionView(session) {
     })),
     voteCounts: voteCounts(session),
     selectedOptionId: session.selectedOptionId,
-    updatedAt: session.updatedAt
+    updatedAt: session.updatedAt,
+    revision: session.revision || 0
   };
 }
 
@@ -574,6 +631,24 @@ function validOption(session, optionId) {
     throw error;
   }
   return optionId;
+}
+
+async function commitGroupSession(session) {
+  session.revision = Number(session.revision || 0) + 1;
+  session.updatedAt = nowIso();
+  await saveGroupSession(session);
+  return session;
+}
+
+async function safeLogAudit(runtime, event, details) {
+  const audit = typeof runtime?.logAudit === "function" ? runtime.logAudit : logAudit;
+  try {
+    await audit(event, details);
+    return true;
+  } catch (error) {
+    console.warn(`Audit log failed for ${event}: ${error.message}`);
+    return false;
+  }
 }
 
 async function requireSession(sessionId) {
