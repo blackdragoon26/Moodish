@@ -302,6 +302,7 @@ button, a { -webkit-tap-highlight-color: transparent; }
 html[data-theme="dark"] :is(
   .login-button.google,
   .login-button.demo,
+  .app-download-card,
   .builders-link,
   .theme-toggle,
   .topbar,
@@ -309,6 +310,7 @@ html[data-theme="dark"] :is(
   .surface,
   .recommendation-deck,
   .option-card,
+  .cart-review-bar,
   .bubble,
   .participant-card,
   .enterprise-flow article,
@@ -317,11 +319,19 @@ html[data-theme="dark"] :is(
   .truth-grid article,
   .docs-table-wrap
 ) { background-color: #241d22; }
-html[data-theme="dark"] :is(input, select, textarea, .composer, .meal-dial, #managerInputs article, .coverage-person, .fulfilment-block) {
+html[data-theme="dark"] .group-seal { color: #d7e8d3; border-color: #4f6b56; background: #2c4335; }
+html[data-theme="dark"] .progress-track { background: #332a30; }
+html[data-theme="dark"] :is(input, select, textarea, .composer, .meal-dial, .coverage-person, .fulfilment-block) {
   color: var(--ink);
   border-color: var(--line);
   background: #1c171b;
 }
+html[data-theme="dark"] #managerInputs article {
+  color: var(--ink);
+  border-color: var(--line);
+  background: #1c171b;
+}
+html[data-theme="dark"] .composer:focus-within { border-color: var(--accent); }
 html[data-theme="dark"] :is(.option-card, .surface, .recommendation-deck, .participant-card) {
   box-shadow: 0 18px 55px rgba(0,0,0,.24);
 }
@@ -468,7 +478,12 @@ html[data-theme="dark"] button:disabled {
   display: grid; grid-template-columns: 1fr 42px 48px; align-items: end; gap: 8px; max-width: 800px; padding: 10px 10px 10px 18px;
   border: 1px solid #d8cec1; border-radius: 22px; background: #fff; box-shadow: var(--shadow);
 }
+.composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(239,91,54,.12), var(--shadow); }
 .composer textarea { width: 100%; max-height: 140px; resize: none; border: 0; outline: 0; padding: 12px 0; background: transparent; color: var(--ink); line-height: 1.45; }
+.composer textarea:focus-visible { outline: 0; }
+@media (forced-colors: active) {
+  .composer textarea:focus-visible { outline: 2px solid CanvasText; outline-offset: 2px; }
+}
 .composer button, form > button, #confirmGroupCart {
   display: grid; place-items: center; min-height: 46px; border: 0; border-radius: 14px; padding: 10px 16px; color: #fff; background: var(--accent); font-weight: 900; cursor: pointer;
 }
