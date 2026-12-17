@@ -242,6 +242,12 @@ function showProductView(view) {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
+$("#chatInput").addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  $("#chatComposer").requestSubmit();
+});
+
 $("#chatComposer").addEventListener("submit", async (event) => {
   event.preventDefault();
   const input = $("#chatInput");
